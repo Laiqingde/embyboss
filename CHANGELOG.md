@@ -2,6 +2,62 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-10（P3：订单服务与支付回调）
+
+> 「付费购买注册和续期」8 阶段计划的第 3 阶段：订单服务（下单、到账处理、查单确认）和易支付异步回调 `/pay/notify`。不含定时对账调度（P4）、注册/续期的开通动作和用户面板（P5/P6）、管理面板和文档（P7）。状态：已提交至分支 `feat/pay-p3-notify`，等待 PR 合并，尚未部署；`pay.status` 默认关闭，合并后在开启前运行时行为不变。
+
+### 新增
+
+- **涉及文件**：`bot/payments/service.py`
+- `start_order(tg, kind, days, pay_type, clientip, gateway=None)`：依次校验 `pay.status`、订单类型、支付方式（`alipay`/`wxpay`）、天数（`validate_days`，`min_days`–`max_days`），拼 `notify_url = https://{notify_domain}/pay/notify`（`notify_domain` 带不带 `https://`、末尾 `/` 都可），先构造网关（配置不完整在建单前失败），再建 pending 订单（金额 `Decimal`）、调网关下单，返回 `StartedOrder(out_trade_no, amount, result: CreateResult)`。
+- 网关下单失败时把订单置为 `expired` 后重新抛出原异常，不留 pending 垃圾单。为什么选 `expired` 而不是新增 `failed`：`expired` 本来就表示「未支付关闭」，新增状态要改迁移和状态机，收益不大；而且若网关其实已建单、用户照样付了款，回调仍能走 `expired → paid`，不会丢钱。
+- `handle_paid(out_trade_no, trade_no, money, pay_type, notify_raw, source)`：回调（`source="notify"`）与对账（`source="reconcile"`，P4 复用）共用。在一个事务里 `get_order_for_update`（`SELECT ... FOR UPDATE`）锁单 → 金额 `Decimal` 比较（`"30"`、`"30.0"`、`"30.00"` 视为相等，非法金额视为不符）→ `pending → paid`；已是 `paid`/`fulfilled` 时返回 `duplicate`，不重复触发开通；`expired → paid` 也允许（见下）。数据库操作放在 `asyncio.to_thread` 中执行，等行锁时不阻塞事件循环。返回值为 `paid`/`duplicate`/`not_found`/`amount_mismatch`/`error`。
+- `expired → paid` 的理由：订单超时只是本地判断，用户在超时后才完成支付时钱已经进了商户账户，拒绝会导致「收了钱不开通」。因此允许转为 `paid` 并打一条 warning 日志（`已过期订单收到到账确认`），便于管理员留意。`sql_order` 新增专用函数 `mark_expired_order_paid`，`mark_order_paid` 仍只接受 `pending`，状态机的其他迁移不变。
+- 开通钩子：`register_fulfiller(kind, coro_fn)` / `unregister_fulfiller(kind)`，按 `register`/`renew` 注册。`handle_paid` 只在本次真正迁移为 `paid` 时调用一次，且在事务提交之后调用；钩子抛异常只记 error 日志，不回滚 `paid`（订单停在 `paid`，由后续补偿开通）。没有注册钩子时只记 info 日志。P5/P6 实现具体开通逻辑。
+- `confirm_by_query(out_trade_no, gateway=None)`（P4 对账用）：查单后除 `QueryResult.paid`（即 `is_query_paid`，`status == 1`）外，还要求查单返回的 `pid` 等于配置 `pid`、`QueryResult.money` 等于订单 `amount`（`Decimal` 比较），任一不符返回 `pid_mismatch`/`amount_mismatch`、不改订单并记 warning；全部满足才调 `handle_paid(source="reconcile")`。为什么：查单响应没有签名，只靠 HTTPS，多核对两个字段防止配置错网关或网关数据错乱时误开通。返回中缺少 `pid` 也视为不符。
+- notify_raw 脱敏：`sanitize_raw` 去掉 `sign`、`sign_type` 和任何名为 `key` 的字段（大小写不敏感）后再以 JSON 入库，`handle_paid` 收到 dict 时自动脱敏。为什么：签名本身虽不是密钥，但留在库里没有用处，且评审和安全检查要求库中不留签名与密钥相关字段；查单响应的原始数据也走同一函数。
+- **涉及文件**：`bot/web/api/pay.py`、`bot/web/api/__init__.py`（`pay_api_route`，前缀 `/pay`）、`bot/web/__init__.py`（`include_router`）
+- 新增 `/pay/notify`，同时支持 GET（易支付默认）和 POST 表单。**不挂 `verify_token`**：网关拿不到 bot token，挂上后回调全部 401。安全完全依赖以下校验，按顺序：`pay.status` 关闭 → 403 `fail`；验签（`epay_gateway.verify`，配置 key，未配置 key 也拒绝）失败 → 400 `fail`；`pid` 不等于配置 → 400 `fail`；`trade_status != TRADE_SUCCESS` → 200 `success` 但不改订单；缺 `out_trade_no`/`money` → 400 `fail`；之后由 `handle_paid` 核对订单存在和金额：成功或幂等命中 → 200 `success`，未知订单/金额不符 → 400 `fail`，数据库等内部错误 → 500 `fail`。
+- 非成功 `trade_status` 选择返回 `success` 不改订单的理由：这类推送已通过验签，是网关的真实状态通知；返回 `fail` 只会让网关按重试策略反复推送同一非成功状态，没有任何收益。
+- HTTP 状态码的选择：易支付只看正文是否为 `success`，状态码不影响网关行为；区分 4xx（请求本身不合法，重推也不会成功）与 500（内部错误，网关重推后可再处理）是为了在反向代理访问日志里便于排查。
+- 日志只记订单号和处理结果，不打印完整查询串、签名或金额以外的参数。
+- 暴露范围：Web 服务只在 `api.status = true` 时启动（`bot/web/__init__.py` 的 `Web.start` 在 `init_api` 之前就判断并返回），`api.status` 关闭时 `/pay/notify` 不会注册也不会监听端口。因此开启付费功能需要同时开启 `api.status`，并让 `notify_domain` 的 HTTPS 反向代理把 `/pay/notify` 转发到 `http_port`。
+
+### 修改
+
+- **涉及文件**：`bot/payments/epay_gateway.py`
+- `_request_json` 发请求时加 `allow_redirects=False`，3xx 按「HTTP 非 200」抛 `PaymentGatewayError`。为什么：查单的 key 在 GET 查询串里，若网关域名返回重定向（被劫持或配置错误），aiohttp 默认跟随会把带 key 的请求发往其他主机。
+- **涉及文件**：`bot/sql_helper/sql_order.py`
+- 新增 `mark_expired_order_paid`（`expired → paid`），模块说明里的状态机同步更新。
+
+### 配置
+
+- **涉及文件**：`requirements-dev.txt`
+- 新增 `httpx>=0.27,<1`：FastAPI/Starlette 的 `TestClient` 依赖 httpx，回调路由端到端测试需要；不进入运行时镜像。
+
+### 文档
+
+- **涉及文件**：`docs/known-issues.md`
+- 移除「订单超时后才到账（expired → paid）尚未处理」：P3 已允许 `expired → paid`。新增「付款成功后尚未开通（开通钩子未实现）」「支付回调依赖 api.status 和反向代理」「进程时区与数据库时区不一致」三项，并在「易支付协议细节未核验」中补充 P3 仍未接真实网关、对账要求查单返回 `pid`。
+
+### 调查结论
+
+- 时区：现有代码（`sql_emby` 的 `cr`/`ex`、`bot/scheduler/check_ex.py`、`partition_access.py` 等）全部使用 naive 的 `datetime.now()`（进程本地时间），订单的 `created_at`/`paid_at`/`expired_at` 和超时判断 `get_timeout_pending_orders` 也用同一个 `datetime.now()`，P3 没有引入另一套时钟。`Dockerfile` 已设 `TZ=Asia/Shanghai`；裸机或 systemd 部署时须保证进程时区与之一致，否则订单时间与 emby 到期时间会错开。注意 MySQL 的 `NOW()` 与 Python 时钟可以不同（测试服务器上 MySQL 容器为 UTC、Python 进程为 Asia/Shanghai，相差 8 小时），代码里所有时间都由 Python 写入，不依赖数据库 `NOW()`，因此不受影响；今后新增 SQL 时也不要混用 `NOW()`。
+- 测试的 `bot-test` 日志器会被 `test_migration` 中 alembic `env.py` 的 `logging.config.fileConfig`（默认 `disable_existing_loggers=True`）禁用，导致排在它之后的 `caplog` 断言收不到日志。`tests/conftest.py` 新增 autouse fixture 在每个用例前重新启用。
+
+### 验证
+
+- 本地：`uv venv --python 3.10 .venv`，安装去掉 `uvloop` 的 `requirements.txt` 副本 + `pytest`、`aioresponses`、`httpx`（FastAPI `TestClient` 依赖）；`.venv/Scripts/python -m pytest -q` → 190 passed（原 134 + 新增 56）。
+  - `tests/test_pay_service.py`：重复到账只处理一次且钩子只调用一次、`fulfilled` 幂等、金额不符（含非法金额）拒绝、金额 `Decimal` 等值、未知订单、`expired → paid` 及 warning、无钩子只记日志、钩子失败保持 `paid`、钩子在提交后执行、notify_raw 不含 `sign`/`sign_type`/`key`；`start_order` 天数越界拒绝且不建单、开关关闭、支付方式非法、网关失败后订单为 `expired`；`confirm_by_query` 金额不符、`pid` 不符/缺失、未支付均不改订单。
+  - `tests/test_pay_notify.py`（FastAPI `TestClient` 端到端，参数用 `sign` 现算）：成功与重复回调、POST 表单、签名错误、篡改金额、签名有效但金额不符、`pid` 不符、未知订单、缺订单号、非成功 `trade_status` 不改订单、开关关闭 403、`expired` 订单到账、内部错误 500、日志不含签名和查询串。
+  - `tests/test_epay_gateway.py`：301/302/307 不跟随重定向、抛 `PaymentGatewayError`、请求带 `allow_redirects=False`。
+- MySQL 行锁：用 `scripts/pay_mysql_lock_check.py` 在一次性 `mysql:5.7`（5.7.44，`REPEATABLE-READ`）+ `python:3.10-slim` 容器中执行，迁移从空库升到 `20261209_03` 成功。两个连接并发对同一订单调用 `handle_paid`，第一个拿锁的事务在提交前多持锁 2 秒：
+  - pending、notify+notify：结果 `paid` + `duplicate`，钩子 1 次，第二个连接等锁 1.95 秒后看到 `paid`。
+  - expired、notify+reconcile：结果 `paid` + `duplicate`，钩子 1 次，第二个连接等锁 2.01 秒。
+  - 不加延迟、4 个连接并发 × 20 轮：每轮恰好 1 个 `paid`、1 次钩子。
+  - 测试结束后已删除本次创建的容器、匿名卷、网络、目录和本次新拉的两个镜像，与测试前记录的基线（镜像、容器、网络、卷、`/root` 目录、磁盘占用）逐项对比无差异。
+- 回滚方式：revert 本次提交；本阶段无数据库迁移和线上配置变更。
+
 ## 2026-12-09（P2：易支付网关客户端）
 
 > 「付费购买注册和续期」8 阶段计划的第 2 阶段：只做支付网关客户端（签名/验签、下单、查单、二维码），不含回调路由、订单服务、对账调度、面板（P3–P7）。状态：已提交至分支 `feat/pay-p2-gateway`，等待 PR 合并，尚未部署；本阶段代码尚无调用方，合并后运行时行为不变。

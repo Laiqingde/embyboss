@@ -1,7 +1,8 @@
 """
 付费注册/续期订单表 pay_order。
 
-状态机：pending -> paid -> fulfilled，pending -> expired；其余迁移一律拒绝（返回 False，不改数据）。
+状态机：pending -> paid -> fulfilled，pending -> expired，expired -> paid（超时后才到账，钱已收到不能丢单，P3 起）；
+其余迁移一律拒绝（返回 False，不改数据）。
 迁移用带当前状态条件的 UPDATE（WHERE out_trade_no=? AND status=?）实现，并发下也只有一方能成功。
 
 带 session 参数的函数：传入 session 时只在该事务里执行、不提交，由调用方（P3 回调处理）负责 commit/rollback；
@@ -169,6 +170,15 @@ def _run_transition(session, out_trade_no: str, from_status: str, to_status: str
 def mark_order_paid(out_trade_no: str, trade_no: Optional[str] = None, pay_type: Optional[str] = None,
                     notify_raw: Optional[str] = None, paid_at: Optional[datetime] = None, session=None) -> bool:
     return _run_transition(session, out_trade_no, STATUS_PENDING, STATUS_PAID,
+                           trade_no=trade_no, pay_type=pay_type, notify_raw=notify_raw,
+                           paid_at=paid_at or datetime.now())
+
+
+# expired -> paid：订单超时置为 expired 后网关才确认到账。钱已收到，必须转为 paid 以便开通，由调用方记 warning。
+def mark_expired_order_paid(out_trade_no: str, trade_no: Optional[str] = None, pay_type: Optional[str] = None,
+                            notify_raw: Optional[str] = None, paid_at: Optional[datetime] = None,
+                            session=None) -> bool:
+    return _run_transition(session, out_trade_no, STATUS_EXPIRED, STATUS_PAID,
                            trade_no=trade_no, pay_type=pay_type, notify_raw=notify_raw,
                            paid_at=paid_at or datetime.now())
 

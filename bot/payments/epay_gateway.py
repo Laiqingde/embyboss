@@ -8,6 +8,7 @@
 
 密钥保护：查单请求的 key 在 GET 参数里，aiohttp 的异常文本会带上完整 URL。因此网络异常只记录异常类型和脱敏后的文本，
 日志里的 URL 只写路径（/mapi.php、/api.php?act=order），抛出的异常不链接原始异常（from None）。
+请求一律 allow_redirects=False，3xx 按 HTTP 非 200 处理，避免 key 随重定向发往其他主机。
 """
 import hashlib
 import hmac
@@ -116,7 +117,8 @@ class EpayGateway:
         url = self.base_url + path
         try:
             async with aiohttp.ClientSession(timeout=self.timeout) as session:
-                async with session.request(method, url, **kwargs) as resp:
+                # 禁止跟随重定向：查单的 key 在查询串里，若网关（或被劫持的域名）返回 3xx，跟随会把 key 带到别的主机
+                async with session.request(method, url, allow_redirects=False, **kwargs) as resp:
                     status = resp.status
                     body = await resp.text()
         except Exception as e:  # noqa: BLE001

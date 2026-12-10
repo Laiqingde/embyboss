@@ -1,11 +1,25 @@
 # 已知问题
 
-## 订单超时后才到账（expired → paid）尚未处理
+## 付款成功后尚未开通（开通钩子未实现）
 
-- 影响范围：付费注册/续期（P1 起）。
-- 触发条件：用户在订单置为 `expired` 之后才完成支付，网关回调到达。
-- 现状：`bot/sql_helper/sql_order.py` 只允许 `pending → paid`，`mark_order_paid` 对 `expired` 订单返回 `False`，钱已收但不会开通。
-- 处理建议：P3 回调处理时识别这种情况（查单确认已支付后允许 `expired → paid` 或通知管理员人工处理）。
+- 影响范围：付费注册/续期（P3 起）。
+- 触发条件：`pay.status` 开启且用户完成支付。
+- 现状：P3 的 `handle_paid` 把订单置为 `paid` 后只调用 `register_fulfiller` 注册的钩子；`register`/`renew` 的开通逻辑在 P5/P6 实现，在此之前订单停在 `paid`，只记一条 info 日志。钩子失败时订单同样停在 `paid`，目前没有自动补偿。
+- 处理建议：P5/P6 合并前不要在生产开启 `pay.status`；P4/P5 增加对 `paid` 未 `fulfilled` 订单的补偿重试。
+
+## 支付回调依赖 api.status 和反向代理
+
+- 影响范围：`/pay/notify`（P3 起）。
+- 触发条件：`api.status = false`（Web 服务整体不启动，回调 404/连接失败），或 `notify_domain` 的 HTTPS 反向代理没有把 `/pay/notify` 转发到 `api.http_port`。
+- 现状：回调不挂 `verify_token`，靠验签、pid、金额校验保证安全；用户已付款但回调失败时，订单只能靠 P4 的对账（`confirm_by_query`）补救。
+- 处理建议：开启付费前确认 `api.status = true`，并从公网用 `curl https://<notify_domain>/pay/notify` 确认能收到 `fail`（无签名请求的预期响应）。
+
+## 进程时区与数据库时区不一致
+
+- 影响范围：订单时间与 emby 到期时间（全项目）。
+- 触发条件：Python 进程时区与预期不一致（Docker 部署已由 `Dockerfile` 设 `TZ=Asia/Shanghai`；裸机/systemd 部署取决于系统时区）。另外 MySQL `NOW()` 可能是 UTC（P3 在测试服务器上实测 MySQL 容器 UTC、Python Asia/Shanghai，相差 8 小时）。
+- 现状：所有时间字段都由 Python 的 naive `datetime.now()` 写入，订单超时判断用同一时钟，不使用数据库 `NOW()`，因此只要进程时区固定就一致。
+- 处理建议：部署时统一设置 `TZ=Asia/Shanghai`；新增 SQL 不要混用数据库 `NOW()`/`CURRENT_TIMESTAMP`。
 
 ## 初始迁移 20260315_01 只能在 MySQL 上执行
 
@@ -24,7 +38,8 @@
 
 - 影响范围：`bot/payments/epay_gateway.py`（P2 起）。
 - 触发条件：大力支付文档页 `https://dalipay.gxftqd.com/doc/doc_old.html` 在 2026-12-09 访问时只返回 `Document file not found`，P2 的签名规则、字段名、`code`/`status`/`trade_status` 取值均按任务说明中的协议描述实现，签名测试样例为按规则手算（`md5sum` 独立计算），不是文档官方样例；本阶段也未连接真实网关。
-- 处理建议：拿到商户 pid/key 后，在 P3/P4 联调时用真实下单、查单、回调各跑一笔小额订单核对字段；若网关返回的 `code`、`status` 类型与实现不同，以真实响应为准修正。
+- 处理建议：拿到商户 pid/key 后，用真实下单、查单、回调各跑一笔小额订单核对字段；若网关返回的 `code`、`status` 类型与实现不同，以真实响应为准修正。
+- P3 补充：截至 P3 仍未连接真实网关，回调路由只用本地算出的签名做端到端测试。另外 P3 的 `confirm_by_query` 要求查单响应带 `pid` 字段（缺失视为不符、不改订单），若真实网关查单不返回 `pid`，对账会一直不生效，需要联调时确认。
 
 ## 查单接口的 key 走 GET 查询串
 

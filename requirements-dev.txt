@@ -4,3 +4,5 @@
 -r requirements.txt
 pytest~=8.3
 aioresponses~=0.7.9
+# FastAPI TestClient 依赖（P3 回调路由端到端测试）
+httpx>=0.27,<1

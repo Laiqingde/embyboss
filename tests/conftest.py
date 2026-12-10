@@ -44,3 +44,12 @@ def db():
     Base.metadata.create_all(engine)
     yield sql_order
     Base.metadata.drop_all(engine)
+
+
+@pytest.fixture(autouse=True)
+def _enable_bot_logger():
+    """alembic 的 env.py 调 logging.config.fileConfig（默认 disable_existing_loggers=True）会禁用 bot-test 日志器，
+    之后的 caplog 断言就收不到记录；每个用例前重新启用。"""
+    logger = logging.getLogger("bot-test")
+    logger.disabled = False
+    yield
