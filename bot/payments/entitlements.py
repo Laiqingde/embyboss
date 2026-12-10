@@ -223,8 +223,10 @@ def paid_register_precheck(out_trade_no: str, tg: int) -> Tuple[str, Optional[Pa
 
 
 # Emby 建号成功后在一个事务里落库并把订单改为 fulfilled。返回 REG_DONE 或拒绝原因（已回滚，调用方需删除刚建的 Emby 账户）。
-# 字段与现有注册一致：embyid/name/pwd/pwd2、lv='b'、cr=现在、ex=建号时算出的到期时间（现在 + 订单天数）；us 不动（付费注册不消耗资格）。
-def complete_paid_register(out_trade_no: str, tg: int, embyid: str, name: str, pwd: str, pwd2: str,
+# 字段：embyid/name/pwd2、lv='b'、cr=现在、ex=建号时算出的到期时间（现在 + 订单天数）；us 不动（付费注册不消耗资格）。
+# P7（老板 2026-12-10 决定）：付费注册不保存用户自设的 Emby 密码，emby.pwd 写 None（所以本函数不接收密码）；
+# 密码只在开号成功消息里发给用户一次。其他注册方式和老数据不变。
+def complete_paid_register(out_trade_no: str, tg: int, embyid: str, name: str, pwd2: str,
                            ex: datetime, now: Optional[datetime] = None) -> str:
     with Session() as session:
         try:
@@ -238,7 +240,7 @@ def complete_paid_register(out_trade_no: str, tg: int, embyid: str, name: str, p
                 return result
             user.embyid = embyid
             user.name = name
-            user.pwd = pwd
+            user.pwd = None
             user.pwd2 = pwd2
             user.lv = 'b'
             user.cr = now or datetime.now()

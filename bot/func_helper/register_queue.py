@@ -3,7 +3,8 @@
 
 付费注册任务（RegisterJob.order_no 非空）与原有任务的区别：
 - 入队和处理都跳过注册名额检查（名额已在付款前检查过；钱付了必须能开号），也不检查/扣除注册资格 us；
-- Emby 密码用用户自设的 job.password（不自动生成），密码不写日志、不回显；
+- Emby 密码用用户自设的 job.password（不自动生成），密码不写日志；P7 起不写 emby.pwd（存 None），只在开号成功消息里
+  发给用户一次；
 - 建号成功后由 entitlements.complete_paid_register 在订单行锁内写 emby 表并把订单 paid -> fulfilled；
   落库被拒（订单已开通、该 tg 已有账户等）时删除刚建的 Emby 账户，保证一个订单最多一个账户；
 - 落库抛异常时结果不明（P7）：数据库可能已提交、只是连接在返回前断开。先用新连接重新读订单和 emby 行
@@ -234,7 +235,7 @@ class RegisterQueueManager:
             )
         eid, pwd, ex = data[0], data[1], data[2]
         try:
-            done = await asyncio.to_thread(ent.complete_paid_register, no, job.user_id, eid, job.username, pwd,
+            done = await asyncio.to_thread(ent.complete_paid_register, no, job.user_id, eid, job.username,
                                            job.pwd2, ex)
         except Exception as e:
             LOGGER.error(f"【付费注册】落库异常，结果不明，重新读取确认 tg={job.user_id} out_trade_no={log_safe(no)}: "
@@ -270,7 +271,7 @@ class RegisterQueueManager:
             f'**▎创建用户成功🎉**\n\n'
             f'· 订单号码 | `{no}`\n'
             f'· 用户名称 | `{job.username}`\n'
-            f'· 用户密码 | 你刚才设置的密码（为安全不再显示）\n'
+            f'· 用户密码 | `{pwd}`（仅发送这一次：Bot 不保存付费注册的密码，请自行妥善保管）\n'
             f'· 安全密码 | `{job.pwd2}`（仅发送一次）\n'
             f'· 到期时间 | `{ex.strftime("%Y-%m-%d %H:%M:%S")}`\n'
             f'· 当前线路：\n'

@@ -368,14 +368,15 @@ def test_paid_register_success(env, db):
     got = db.get_order(order.out_trade_no)
     assert got.status == "fulfilled" and got.fulfilled_at is not None
     u = get_user(TG)
-    assert u.embyid == "EID1" and u.name == "alice" and u.pwd == SECRET and u.pwd2 == "1234" and u.lv == "b"
+    assert u.embyid == "EID1" and u.name == "alice" and u.pwd is None and u.pwd2 == "1234" and u.lv == "b"
     assert near(u.ex, datetime.now() + timedelta(days=60)) and near(u.cr, datetime.now())
     assert u.us == 0  # 付费注册不动注册资格
     assert env.emby.created == [("alice", 60, SECRET)]
     assert env.open.tem == 1
     assert register_flow.pending_inputs.get(TG) is None
     final = env.edits[-1][1]
-    assert "创建用户成功" in final and SECRET not in final and order.out_trade_no in final
+    # P7：开号成功消息把密码发给用户一次并提示自行保管（Bot 不保存）
+    assert "创建用户成功" in final and SECRET in final and "自行妥善保管" in final and order.out_trade_no in final
 
 
 def test_paid_register_uses_order_days_not_job_days(env, db):
@@ -482,7 +483,7 @@ def test_existing_account_rejected(env, db, caplog):
 def test_complete_paid_register_rejects_existing_account(db):
     new_user(embyid="OLD", lv="b")
     order = paid_register_order(db)
-    r = entitlements.complete_paid_register(order.out_trade_no, TG, "NEW", "n", "p", "1", datetime.now())
+    r = entitlements.complete_paid_register(order.out_trade_no, TG, "NEW", "n", "1", datetime.now())
     assert r == entitlements.REG_HAS_ACCOUNT
     assert get_user(TG).embyid == "OLD" and db.get_order(order.out_trade_no).status == "paid"
 
@@ -491,7 +492,7 @@ def test_complete_paid_register_rejects_other_users_order(db):
     new_user()
     new_user(tg=TG + 1)
     order = paid_register_order(db, tg=TG + 1)
-    r = entitlements.complete_paid_register(order.out_trade_no, TG, "NEW", "n", "p", "1", datetime.now())
+    r = entitlements.complete_paid_register(order.out_trade_no, TG, "NEW", "n", "1", datetime.now())
     assert r == entitlements.REG_ORDER_INVALID
     assert get_user(TG).embyid is None
 
@@ -510,8 +511,10 @@ def test_password_not_in_logs_or_order_table(env, db, caplog):
         row = s.get(PayOrder, order.out_trade_no)
         values = [str(getattr(row, c.name)) for c in PayOrder.__table__.columns]
     assert all(SECRET not in v for v in values)
-    assert all(SECRET not in t for t in env.texts())  # 也不回显给用户
-    assert get_user(TG).pwd == SECRET  # emby 表与现有注册一致（明文，见 known-issues）
+    # P7：密码只在开号成功消息里发给用户一次，其他消息（确认、排队、处理中）都不含密码
+    with_secret = [t for t in env.texts() if SECRET in t]
+    assert len(with_secret) == 1 and "创建用户成功" in with_secret[0] and "自行妥善保管" in with_secret[0]
+    assert get_user(TG).pwd is None  # P7：付费注册不保存密码
 
 
 # ---------- 输入处理 ----------

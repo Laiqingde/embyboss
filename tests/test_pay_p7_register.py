@@ -128,7 +128,7 @@ def test_input_requires_confirmation_and_hides_secrets(env, db):
     assert env.emby.created == [("alice", order.days, SECRET)]
     assert db.get_order(order.out_trade_no).status == "fulfilled"
     assert len(register_flow.pending_confirms) == 0     # 确认后不再保留密码
-    assert all(SECRET not in t for t in env.texts())
+    assert [t for t in env.texts() if SECRET in t] == [env.edits[-1][1]]  # 只有开号成功消息带密码
 
 
 def test_redo_discards_input(env, db):
@@ -274,7 +274,7 @@ def test_verify_paid_register(db, monkeypatch):
     new_user()
     order = paid_register_order(db)
     assert entitlements.verify_paid_register(order.out_trade_no, TG, "E1") == entitlements.VERIFY_NOT_COMMITTED
-    entitlements.complete_paid_register(order.out_trade_no, TG, "E1", "n", "p", "1", datetime.now() + timedelta(days=1))
+    entitlements.complete_paid_register(order.out_trade_no, TG, "E1", "n", "1", datetime.now() + timedelta(days=1))
     assert entitlements.verify_paid_register(order.out_trade_no, TG, "E1") == entitlements.VERIFY_COMMITTED
     assert entitlements.verify_paid_register(order.out_trade_no, TG, "E2") == entitlements.VERIFY_NOT_COMMITTED
 
@@ -294,3 +294,25 @@ async def _enqueue(env, job):
     q = env.queue()
     await q.enqueue(job)
     await q._queue.join()
+
+
+# ---------- 付费注册不保存 Emby 密码（老板 2026-12-10 决定） ----------
+
+def test_paid_register_stores_no_password_and_rebind_ok(env, db):
+    from bot.sql_helper.sql_emby import Emby, sql_get_emby, sql_update_emby
+    new_user()
+    new_user(tg=TG + 1)
+    order = paid_register_order(db)
+    run(_enqueue(env, paid_job(env, order)))
+    u = get_user(TG)
+    assert u.embyid == "EID1" and u.pwd is None and u.pwd2 == "1234"
+    final = env.edits[-1][1]
+    assert SECRET in final and "自行妥善保管" in final      # 密码仍发给用户一次
+    # 服务器面板的显示逻辑（server_panel.py: '空' if not data.pwd else data.pwd）不报错
+    assert ('空' if not u.pwd else u.pwd) == '空'
+    # 换绑 TG（member_panel.py）原样带上 pwd=None，写库不报错
+    e = sql_get_emby(tg=TG)
+    assert sql_update_emby(Emby.tg == TG + 1, embyid=e.embyid, name=e.name, pwd=e.pwd, pwd2=e.pwd2,
+                           lv=e.lv, cr=e.cr, ex=e.ex, iv=e.iv)
+    moved = get_user(TG + 1)
+    assert moved.embyid == "EID1" and moved.pwd is None
