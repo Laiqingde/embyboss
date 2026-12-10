@@ -2,6 +2,76 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-10（P7：管理、收尾修复和上线文档）
+
+> 「付费购买注册和续期」8 阶段计划的最后一阶段：`/config` 里的「💳 支付设置」、管理员查单与「需人工处理订单」「重试开通」；P6 评审遗留（`emby_create` 中途失败清理、付费注册开通信息确认、落库结果不明时不误删账户）；评审小问题（用户取消待支付订单、删除多余的 `asyncio` 依赖）；`/update_bot` 修复；付费注册不再保存 Emby 密码（老板决定）；上线文档 `docs/payment.md`。状态：已提交至分支 `feat/pay-p7-admin-docs`，等待 PR 合并，尚未部署；`pay.status` 默认关闭。无数据库迁移、无新增配置项。
+
+### 新增
+
+- **涉及文件**：`bot/payments/admin.py`（新增）、`bot/modules/panel/pay_admin_panel.py`（新增）、`bot/modules/panel/__init__.py`、`bot/func_helper/fix_bottons.py`、`bot/__init__.py`、`bot/sql_helper/sql_order.py`
+- 支付设置面板（`/config` →「💳 支付设置」）：可改 `status`、`unit_price`、`min_days`、`max_days`、`order_expire_minutes`，写回走现有 `save_config()`（`Pay` 的序列化器保证 key 以明文写回）。为什么用「当前配置 + 新值重新构造 `Pay`」校验：与启动加载时的校验器完全一致，避免面板写出启动时会被拒绝的组合（如 `min_days > max_days`、单价 3 位小数）。单价额外要求输入本身最多 2 位小数且 > 0（`Decimal("1.234")` 不会被静默四舍五入）；订单有效分钟限 1–1440。保存失败时回滚内存值。key 不显示、不可改，只显示「已配置 / 未配置」。
+- 打开付费开关前检查：`gateway_url`（且必须 `https://`）、`pid`、`key`、`notify_domain` 已配置、`api.status` 已开启，缺任何一项拒绝并列出缺什么；关闭不做检查。`gateway_url` 的 HTTPS 要求比任务描述多一项，理由是查单时 key 在 GET 参数里（与文档「gateway_url 必须 HTTPS」一致）。
+- 管理员查单：`/pay_order 订单号` 或面板「🔍 按订单号查询」，显示状态、tg、类型、天数、金额、trade_no、创建/支付/开通/过期时间、补偿次数；「🔍 向网关查单」实时查询，显示支付状态、金额与订单是否一致、返回的 `pid` 是否与配置一致，**只读不改订单**（补单仍走回调/对账的金额、pid 校验，避免管理员误操作绕过）。回显只列固定字段，不输出网关原始响应；异常只显示类型名和经 `log_safe` 转义的信息（`PaymentError` 约定不含 key）。
+- 需人工处理订单：`/pay_orders` 或面板「🧾 需人工处理订单」，两类各最多 30 笔：(1) 创建超过「有效期 + 10 分钟」仍是 pending；(2) paid 且 `fulfill_attempts >= 8`。第 (1) 类的判定是**推断**：对账会在查单确认未付后把超时 pending 置为 expired，所以停住的基本是金额/pid 不符（对账有意不处理）或查单一直失败；没有新增字段记录不符原因，以免为此加迁移。
+- 重试开通：只对第 (2) 类订单显示。先用条件 UPDATE（仍是 paid 且次数 >= 8）把 `fulfill_attempts` 清零、`last_fulfill_at` 置空，再调用该类订单的开通钩子；钩子本身幂等（订单行锁 + 状态检查），与回调、对账并发也只开通一次。仍失败时订单保持 paid，因为次数已清零，补偿任务会按原退避重新自动重试 8 次。
+- 权限：以上处理器全部挂现有的 `admins_on_filter`（owner、admins；原有行为里授权群以群身份发言也放行，已登记 known-issues），回调数据用 `pyadm_` 前缀并以 `^` 锚定。新增 BotCommand `pay_order`、`pay_orders`。
+- **涉及文件**：`bot/payments/service.py`、`bot/payments/renew_flow.py`、`bot/modules/panel/member_panel.py`
+- 用户取消待支付订单（评审小问题 a）：支付链接/二维码消息带「❌ 取消订单」（`paycancel-{订单号}`）。`service.cancel_order`：只能取消自己的订单；先查一次单（`confirm_by_query`）——已付款则走到账流程（复用 `handle_paid` 的幂等、通知和开通钩子）并拒绝取消；查单失败或金额/pid 不符时不取消（宁可等它按时过期，也不关掉可能已付款的订单）；确认未付才用已有的条件 UPDATE `mark_order_expired`（只改 pending）；UPDATE 没命中时以最新状态为准。取消后用户若仍付了款，回调或 24 小时窗口内的对账照常走 `expired → paid`。
+- **涉及文件**：`scripts/startup_import_check.py`（新增）
+- 启动导入检查脚本：用假配置按 `main.py` 顺序导入全部模块（不调用 `bot.run()`），检查 P7 处理器已注册、迁移版本、开通钩子和定时任务。
+
+### 修复
+
+- **涉及文件**：`bot/func_helper/emby.py`
+- `emby_create` 第 1 步 `/Users/New` 成功、后续设置密码或策略失败（返回失败或抛异常）时，删除第 1 步已建的账户（`_cleanup_half_created` → `emby_del`），删除失败记 error「需人工删除」并带 Emby ID。为什么：原来直接返回 False，留下没有密码、策略不对的孤儿账户并占用用户名，用户用同一个名字重试会一直失败。开放注册、注册码、付费注册都调用 `emby_create`，因此都受益；其他行为不变（成功路径请求序列不变，`/Users/New` 失败时不发删除，隐藏媒体库失败仍只记日志不删号）。
+- **涉及文件**：`bot/payments/register_flow.py`、`bot/func_helper/pay_register_input.py`、`bot/modules/panel/member_panel.py`
+- 付费注册开通信息确认（P6 评审 b）：待输入状态（最长 24 小时）下用户随手发的三段文字原来会被直接当成「用户名 密码 安全码」建号。现在解析成功后只回显用户名（不回显密码和安全码），给「✅ 确认开通 / ✏️ 重新输入」，确认后才进注册队列；原消息仍然收到就删。解析结果（含密码）只放在内存 `pending_confirms`（`PendingConfirms`，5 分钟超时，每次读写先清理超时条目，另用 `loop.call_later` 在超时后主动清理），不写库不写日志；`PendingConfirm.parsed` 不进 repr。每份输入带随机 token，旧消息上的「确认」按钮不能确认之后重新发送的另一份输入；新输入、`/cancel`、「重新输入」都会作废待确认的输入。确认时复查订单（必须仍是同一笔已付款未开通订单）。处理中消息也不再显示安全码。
+- **涉及文件**：`bot/func_helper/register_queue.py`、`bot/payments/entitlements.py`
+- 付费注册落库结果不明时不误删 Emby 账户（P6 风险 3，协调方追加）：`complete_paid_register` 抛异常时，数据库可能已提交、只是连接在返回前断开，原来一律删除刚建的 Emby 账户，会出现「订单已开通但账户被删」。现在先用新连接重新读取（`verify_paid_register`）：订单 `fulfilled` 且 `emby.embyid` 等于刚建的账户 → 按成功处理、不删除；读到数据但不是这种情况 → 确认未落库，删除并保持 paid 让用户重提；读取也失败 → 不删除，记 error「落库结果无法确认……需人工核对」并提示用户已转人工（已登记 known-issues）。
+- **涉及文件**：`bot/func_helper/bot_update.py`（新增）、`bot/modules/panel/sched_panel.py`
+- `/update_bot`（老板已同意）：原实现手动命令不看 `auto_update.status`，且固定 `git fetch --all` + `git pull --all`（依赖本地 origin），force 时 `git reset --hard origin/master`；失败提示里写死上游仓库名 `berry8838/Sakura_embyboss`。现在：开关关闭时手动命令也拒绝（提示先在 `/config` 打开）；执行前发确认按钮（`updbot_ok-0/1`），`/update_bot force` 的确认文案明确说明会 `git reset --hard` 覆盖本地所有改动，确认时再查一次开关；拉取来源改为 `https://github.com/<git_repo>.git` 的默认分支（`git fetch <url> HEAD`），普通模式 `git merge --ff-only FETCH_HEAD`，force 为 `git reset --hard FETCH_HEAD`；任一 git 命令非 0 退出即停止，不装依赖、不重启（原来不看退出码）。`git_repo` 只允许 `owner/repo`（命令经 shell 执行，防注入）。查询 GitHub API 改为线程中执行并加 15 秒超时（原来在事件循环里同步阻塞）。
+
+### 修改
+
+- **涉及文件**：`bot/payments/entitlements.py`、`bot/func_helper/register_queue.py`、`scripts/pay_mysql_register_check.py`
+- 付费注册不再保存用户自设的 Emby 密码（老板 2026-12-10 决定）：`complete_paid_register` 去掉 `pwd` 参数，`emby.pwd` 写 None；`pwd2` 安全码照旧。开号成功消息把密码发给用户这一次，并提示「Bot 不保存付费注册的密码，请自行妥善保管」。影响：该用户「服务器」面板的密码显示为「空」（`server_panel.py` 原有逻辑），换绑 TG 时提示里显示 `None`、写库不报错（有单测）；忘记密码用重置密码功能。开放注册、注册码等其他方式和已有数据不变。
+- **涉及文件**：`requirements.txt`
+- 删除多余的 `asyncio~=3.4.3`：asyncio 是 Python 3 标准库；PyPI 上的 asyncio 3.4.3 是给 Python 3.3 用的回移包，Python 3.10 会优先导入标准库，安装它没有作用，只是多一个无用依赖。文件保持 UTF-16 LE 带 BOM、LF 换行，其余 25 行逐字不变（备份在 `tmp/requirements.txt.bak`，未入库）。
+- **涉及文件**：`tests/test_pay_register.py`
+- P6 用例适配：输入辅助函数 `_input_and_wait` 增加「点确认」一步；付费注册成功用例改为断言 `pwd is None`、成功消息含一次密码。
+
+### 测试
+
+- **涉及文件**：`tests/test_pay_admin.py`（新增 66 个）、`tests/test_pay_p7_register.py`（新增 20 个）
+- 支付设置：单价合法/非法（0、负数、3 位小数、科学计数法、超上限等）、天数与有效分钟边界、key/status 不能经面板改、写回 JSON 中 key 为明文、保存失败回滚；开关检查逐项缺失（含 http 网关、空白 notify_domain、api 关闭）、缺项时不保存、关闭不检查。
+- 权限：按路径加载真实 `filters.py`，owner/admin 放行、陌生人拒绝；加载真实 `pay_admin_panel.py`（记录型假 bot），断言每个处理器的过滤器树里都有 `admins_on_filter`，用真实 Pyrogram `CallbackQuery` 对象验证陌生人任何回调都不命中、管理员恰好命中一个处理器；面板开关被拒时回显不含 key。
+- 查单：详情字段；向网关查单（已付/pid 不符/金额不符、只读不改）；真实 `EpayGateway` + `aioresponses` 模拟异常文本里带 key，回显和全部日志都不含 key。需人工处理列表两类订单的入选与排除。
+- 重试开通：钩子看到的次数已清零、成功后再点被拒；非上限订单/pending/fulfilled/不存在不允许且不调用钩子；失败保持 paid、次数为 0、随后对账补偿成功；用真实续期钩子重试两次只加一次天数。
+- 取消订单：未付 → expired；查单已付 → 不取消且走到账流程（通知一次）；库里已 paid 不查单直接拒绝；查单失败/金额不符不取消；他人订单、已过期订单；查单与 UPDATE 之间被回调改为 paid 时返回已付款；回调数据往返与 64 字节限制。
+- `emby_create`：设密码/设策略失败（自动生成密码与自设密码两种路径）都删除 `U1` 且日志无密码；策略步骤抛异常也删除；删除失败记 error；`/Users/New` 失败不删除；成功路径只有三次 POST。
+- 注册确认：回显用户名、不含密码和安全码、未确认不建号、确认后建号且内存清空；重新输入作废且旧按钮无效；新输入替换旧输入；5 分钟超时清除（假时钟）后确认无效、仍可重发；`/cancel` 清除；确认时订单状态变化。
+- 落库结果不明：已提交 → 不删除、按成功处理；未提交 → 删除并可重提；复查也失败 → 不删除、记 error；`verify_paid_register` 三种结果。
+- 不存密码：付费注册后 `pwd is None`、成功消息含一次密码、换绑写入 None 不报错。
+- `/update_bot`：开关关闭拒绝、非法 `git_repo`（含 `;`、`&&`、`$(...)`、`..`）拒绝、命令使用配置仓库且不含 origin、force/普通命令与确认文案、`sched_panel.py` 不再含 `berry8838`/`origin/master`/`git pull`。
+- 回调数据：扫描 `bot/` 下全部不带 `^` 的 `filters.regex`，断言 P7 新回调数据都不命中且不超过 64 字节。`requirements.txt`：UTF-16 BOM、无 asyncio、关键依赖仍在。
+
+### 验证
+
+- 本地（Windows，uv `.venv`，Python 3.10，跳过 uvloop）：`.venv/Scripts/python -m pytest -q` → 395 passed（原 309 + 新增 86）。首次在新建的 `.venv` 上跑时 `test_pay_renew.py::test_expired_unpaid_order_queries_per_day` 失败过一次，单独重跑和之后多次全量都通过（与本次改动无关，原因未查明，**推断**为首次运行较慢导致的时序问题）。
+- `requirements.txt` 解析：pip 26.3.1 `parse_requirements` 解析出 25 条、无 asyncio；`uv pip compile --python-platform x86_64-manylinux_2_28 --python-version 3.10` 完整解析成功（56 个包、无 asyncio）；测试服务器上 `python:3.10-slim` 里 `pip install -r requirements.txt` 成功（Linux 上含 uvloop）。
+- `/update_bot` 的 git 命令序列在本地临时仓库验证：上游有新提交时 `git fetch <repo> HEAD` + `merge --ff-only FETCH_HEAD` 快进成功；本地有分叉时 `merge --ff-only` 退出码 128 并停止；`reset --hard FETCH_HEAD` 回到上游。未对真实 GitHub 仓库执行。
+- 启动导入检查（测试服务器，一次性 `mysql:5.7` 数据放 tmpfs + `--rm python:3.10-slim`，专用 `--internal` 网络、不映射端口）：`scripts/startup_import_check.py` 在空库上导入全部模块成功，193 个 handler，P7 新增的 15 个处理器全部注册，迁移从空库升到 `20261210_04`，`renew`/`register` 开通钩子和 `pay_reconcile`、`update_bot` 定时任务都在。容器网络是 `--internal`，说明导入期不需要外网。
+- 迁移回滚：按 `docs/payment.md` 第 3 节的命令原样执行，`20261210_04 → 20261209_03`，`pay_order` 列从 19 变 14、预置订单保留；再次启动（导入检查）自动升回 `20261210_04`，列恢复 19、旧订单 `fulfill_attempts=0`。
+- 服务器清理：测试前记录基线（镜像、容器、网络、卷、`/root` 目录、悬空镜像数）；测试后删除容器 `p7ic-mysql`、网络 `p7ic-net`、专用目录 `/root/p7ic`（含源码副本、依赖目录、临时数据库口令文件和日志）以及本次新拉的 `mysql:5.7`、`python:3.10-slim`，与基线逐项 `diff` 无差异；其他生产容器运行时长未变，未触碰。
+- 未做：没有测试用 Telegram Bot、Emby 和真实易支付商户，面板按钮、确认按钮、取消订单、`/update_bot` 的真实交互和真实网关联调留到上线前按 `docs/payment.md` 的清单执行。
+- 回滚方式：revert 本次提交；无数据库迁移、无配置项变更。若已有付费注册用户（`emby.pwd` 为空），回滚后其「服务器」面板仍显示「空」。
+
+### 文档
+
+- **涉及文件**：`docs/payment.md`（新增）、`README.md`、`docs/known-issues.md`
+- `docs/payment.md`：`pay` 段每个字段、前置条件（`api.status`、公网 HTTPS、Caddy/Nginx 只暴露 `/pay/notify` 的示例、建议 `api.http_url=127.0.0.1`、时区）、关闭自动更新与 `/update_bot` 新行为、迁移 03/04 与回滚（先用新代码降级再部署旧代码，命令已实测）、上线顺序与首笔小额联调清单、用户流程、管理员操作、日志关键字。README 新增一节链接到该文档。
+- `docs/known-issues.md`：删除「Emby 建号中途失败可能残留半成品账户」（已修复）。更新：密码明文一节（付费注册已不保存）、待输入状态一节（加确认步骤）、开关关闭后的入口、已有账户的注册订单、补偿上限（可「重试开通」）、回调依赖 api.status（面板已检查）、金额/pid 不符与过期 24 小时后付款（`/pay_orders` 可见，仍无手动关闭/补单按钮，给出 SQL 处理办法）、付费续期不解封（P7 未处理）、未联调（加 P7）。新增：落库结果不明且复查失败、删除半成品账户也失败、管理员命令在授权群里可见、`/update_bot` 普通模式遇分叉失败。
+
 ## 2026-12-10（P6：购买注册）
 
 > 「付费购买注册和续期」8 阶段计划的第 6 阶段：没有 Emby 账户的用户可在面板「💳 购买注册」付款开号。付款成功后按提示发送「用户名 密码 安全码」，Bot 立即删除这条消息，进入现有注册队列建号。含评审追加的两项：到账时比对 `trade_no`、补偿重试对 register 订单生效（语义为「重新提醒」）。不含管理面板和上线文档（P7）。状态：已提交至分支 `feat/pay-p6-register`，等待 PR 合并，尚未部署；`pay.status` 默认关闭，关闭时不显示按钮、对账每轮直接返回，原有开放注册、注册码、续期码行为不变。无数据库迁移。

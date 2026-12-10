@@ -21,6 +21,12 @@
 - 解决不了大的技术问题（因为菜菜），如需要，请自行fork修改，~~如果能提点有意思的pr更好啦~~
 - 反馈请尽量 issue，看到会处理
 
+## 💳 付费购买注册和续期（本 fork 新增）
+
+用户可在 Bot 面板按天付费购买 Emby 账户或续期，对接易支付 V1 协议，默认关闭。配置项、反向代理（只暴露 `/pay/notify`）、时区、数据库迁移与回滚、上线顺序和首笔小额联调清单、用户流程与管理员操作见 👉 [docs/payment.md](docs/payment.md)，已知限制见 [docs/known-issues.md](docs/known-issues.md)。
+
+> 本 fork 默认关闭自动更新；`/update_bot` 在 `auto_update.status` 关闭时拒绝执行，执行前需管理员确认（详见 docs/payment.md 2.4 节）。
+
 > **声明：本项目仅供学习交流使用，仅作为辅助工具借助tg平台方便用户管理自己的媒体库成员，对用户的其他行为及内容毫不知情**
 <br>
 
