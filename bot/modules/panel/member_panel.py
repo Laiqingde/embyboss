@@ -680,22 +680,36 @@ async def pay_renew_go(_, call):
     await _send_payment(call, renew_flow.payment_message(started), '付费续期', started.out_trade_no)
 
 
-# 发送支付消息：payurl 发链接按钮；qrcode/urlscheme 发二维码图片。续期和注册共用。都带「❌ 取消订单」（P7）。
+# 发送支付消息，续期和注册共用，都带「❌ 取消订单」（P7）。有二维码内容（qrcode/urlscheme/payurl）时发二维码图片，
+# payurl 在图片下再带「🔗 前往支付」按钮；按钮被 Telegram 拒绝（如 BUTTON_URL_INVALID）时改为把链接写进说明文字重发。
+# 二维码发不出去时退回文字消息：payurl 给链接按钮或链接原文，其余给支付内容原文。
 async def _send_payment(call, pm, tag, out_trade_no):
     cancel_row = [('❌ 取消订单', renew_flow.cancel_callback(out_trade_no))]
+    if pm.qr_content:
+        attempts = [(pm.text, [cancel_row])]
+        if pm.url:
+            attempts = [(pm.text, [[('🔗 前往支付', pm.url, 'url')], cancel_row]),
+                        (f'{pm.text}\n\n支付链接：{pm.url}', [cancel_row])]
+        try:
+            png = render_qrcode_png(pm.qr_content)
+        except Exception as e:
+            LOGGER.error(f"【{tag}】生成支付二维码失败 tg={call.from_user.id}: {type(e).__name__}")
+            attempts = []
+        for caption, rows in attempts:
+            try:
+                photo = BytesIO(png)
+                photo.name = 'pay.png'
+                await bot.send_photo(call.from_user.id, photo=photo, caption=caption, reply_markup=ikb(rows))
+                await deleteMessage(call)
+                return
+            except Exception as e:
+                LOGGER.error(f"【{tag}】发送支付二维码失败 tg={call.from_user.id}: {type(e).__name__}")
     if pm.url:
         ok = await editMessage(call, pm.text, buttons=ikb([[('🔗 前往支付', pm.url, 'url')], cancel_row]))
         if ok is False:  # 链接按钮被 Telegram 拒绝（BUTTON_URL_INVALID）时改为直接给出链接
             await editMessage(call, f'{pm.text}\n\n支付链接：{pm.url}', buttons=ikb([cancel_row]))
         return
-    try:
-        photo = BytesIO(render_qrcode_png(pm.qr_content))
-        photo.name = 'pay.png'
-        await bot.send_photo(call.from_user.id, photo=photo, caption=pm.text, reply_markup=ikb([cancel_row]))
-        await deleteMessage(call)
-    except Exception as e:
-        LOGGER.error(f"【{tag}】发送支付二维码失败 tg={call.from_user.id}: {type(e).__name__}")
-        await editMessage(call, f'{pm.text}\n\n二维码发送失败，支付内容：`{pm.qr_content}`', buttons=ikb([cancel_row]))
+    await editMessage(call, f'{pm.text}\n\n二维码发送失败，支付内容：`{pm.qr_content}`', buttons=ikb([cancel_row]))
 
 
 # ❌ 取消订单（P7）：只能取消自己的 pending 订单；取消前查一次单，已付款则不取消并走到账流程（逻辑在 service.cancel_order）。

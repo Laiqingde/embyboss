@@ -164,7 +164,8 @@ def _started(kind, value, reused=False):
 
 def test_payment_message_kinds():
     m = renew_flow.payment_message(_started("payurl", "https://pay.example.com/x"))
-    assert m.url == "https://pay.example.com/x" and m.qr_content is None
+    assert m.url == "https://pay.example.com/x" and m.qr_content == "https://pay.example.com/x"
+    assert "扫描二维码" in m.text and "前往支付" in m.text
     assert "20261210000000abcdef" in m.text and "30.00 元" in m.text and "2026-12-10 12:15" in m.text
     assert "微信支付" in m.text and "已有一笔" not in m.text
 

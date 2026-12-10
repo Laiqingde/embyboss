@@ -59,8 +59,9 @@ class PaymentMessage:
     qr_content: Optional[str]   # 非空：渲染成二维码图片发送
 
 
-# 根据 start_order 的结果组织给用户的支付消息。payurl 发链接按钮；qrcode、urlscheme 渲染二维码（urlscheme 同时附上原文，
-# 因为 Telegram 链接按钮只接受 http(s)/tg 链接）。kind 为 register 时（P6）换成购买注册的文案。
+# 根据 start_order 的结果组织给用户的支付消息。三种 kind 都渲染二维码（payurl 也要：电脑端用户只能用手机扫码）；
+# payurl 另发「前往支付」链接按钮；urlscheme 同时附上原文，因为 Telegram 链接按钮只接受 http(s)/tg 链接。
+# kind 为 register 时（P6）换成购买注册的文案。
 def payment_message(started, kind: str = "renew") -> PaymentMessage:
     register = kind == "register"
     result = started.result
@@ -75,8 +76,9 @@ def payment_message(started, kind: str = "renew") -> PaymentMessage:
         lines.append(f"⏳ 请在 {started.expire_at.strftime('%Y-%m-%d %H:%M')} 前完成支付，逾期订单自动关闭")
     url = qr = None
     if result.kind == "payurl":
-        url = result.value
-        lines.append("\n点击下方按钮前往支付。")
+        url = qr = result.value
+        lines.append(f"\n请用{pay_name}扫描二维码支付，或点击下方「🔗 前往支付」按钮打开支付页面"
+                     f"（电脑上请用手机扫码）。")
     elif result.kind == "urlscheme":
         qr = result.value
         lines.append(f"\n请用{pay_name}扫描二维码支付，或在手机上打开：\n`{result.value}`")
