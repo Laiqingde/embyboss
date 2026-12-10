@@ -2,6 +2,26 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-10（修复：大力支付返回 payurl 时也发二维码）
+
+> 状态：已提交到分支 `fix/pay-payurl-qrcode`，PR 待合并，未部署。
+>
+> 更正：此前曾因「payurl 通道打开支付页面报验证失败」暂停本改动，推测与 `clientip=127.0.0.1` 有关；后经确认该通道实际付款成功（20:52 回调到账，之前未见反应是因为 Bot 在 MySQL 重启期间没有处理回调），「验证失败」不是付款失败，暂停取消。
+
+### 修改
+
+- **涉及**：`bot/payments/renew_flow.py`（`payment_message`）、`bot/modules/panel/member_panel.py`（`_send_payment`）
+- 为什么：下单结果为 `kind=payurl`（支付页面链接，如 `https://y1yun.net/pay/submit/xxx/`）时原来只发「🔗 前往支付」链接按钮，电脑端用户无法用手机扫码。
+- `payment_message`：payurl 时 `url` 与 `qr_content` 都填链接，文案改为「请用{支付方式}扫描二维码支付，或点击下方「🔗 前往支付」按钮打开支付页面（电脑上请用手机扫码）」。qrcode、urlscheme 行为不变。
+- `_send_payment`（续期、注册共用）：有二维码内容就发二维码图片；payurl 时图片下带「🔗 前往支付」和「❌ 取消订单」两行按钮。发送失败（如链接按钮被 Telegram 以 `BUTTON_URL_INVALID` 拒绝）时去掉链接按钮、把链接写进说明文字再发一次图；仍失败或二维码生成失败时退回原来的文字链接消息（链接按钮，再不行给链接原文）。
+- 限流复用旧订单时，`service._reuse_or_limit` 用 `pay_order` 里保存的 `pay_kind`/`pay_value` 重建结果，走同一个 `payment_message`/`_send_payment`，因此同样发二维码（`tests/test_pay_payurl_qr.py::test_reused_payurl_order_also_has_qr`）。
+
+### 测试
+
+- 新增 `tests/test_pay_payurl_qr.py`：payurl 消息同时含链接和二维码（续期、注册两种文案）；复用订单同样有二维码；用 ast 取出真实 `_send_payment` 在桩环境执行，覆盖「发图 + 两行按钮」「按钮被拒后链接写进说明重发图」「两次发图都失败退回链接消息」「二维码生成失败且按钮被拒给链接原文」「qrcode 类型行为不变」。
+- 更新 `tests/test_pay_order_limit.py::test_payment_message_kinds` 中 payurl 的断言。
+- 全量 `pytest -q`：421 passed（借用 `../pay-owner-only/.venv` 的环境运行，本 worktree 没有 venv）。
+
 ## 2026-12-10（生产部署：media206 的 Bot 切换到本 fork master 926110f）
 
 > 老板确认方案后执行。状态：**已上线**（2026-12-10 19:51 切换），等待老板在 Telegram 里 `/start` 冒烟；本条目和部署文档在分支 `docs/deploy-206-20261210`，待 PR 合并。
