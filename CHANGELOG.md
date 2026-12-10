@@ -2,6 +2,52 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-10（P4：定时对账与订单过期）
+
+> 「付费购买注册和续期」8 阶段计划的第 4 阶段：定时对账、订单过期、到账私聊通知，以及日志注入修复。不含注册/续期的开通动作和用户面板（P5/P6）、管理面板和文档（P7）。状态：已提交至分支 `feat/pay-p4-reconcile`，等待 PR 合并，尚未部署；`pay.status` 默认关闭，关闭时对账任务每轮直接返回，运行时行为不变。
+
+### 新增
+
+- **涉及文件**：`bot/payments/reconcile.py`、`bot/scheduler/pay_reconcile.py`、`bot/scheduler/__init__.py`、`bot/sql_helper/sql_order.py`
+- 定时对账 `reconcile_once()`：每 120 秒（常量 `RECONCILE_INTERVAL_SECONDS`）跑一轮。为什么必须对账：易支付的异步回调不保证送达（反向代理故障、服务重启期间、网关重推次数用尽都会丢），只靠回调会出现「用户付了钱，订单一直 pending」。每轮取出全部 pending 订单和过期 24 小时内（`EXPIRED_LOOKBACK_HOURS`）的 expired 订单（`sql_order.get_reconcile_candidates`，pending 优先，合计不超过 `MAX_ORDERS_PER_RUN = 50`），逐个调用 P3 的 `confirm_by_query`；确认已付（`status == 1`、`pid`、金额都核对通过）时走 `handle_paid(source="reconcile")`，复用 P3 的 `SELECT ... FOR UPDATE`、幂等和开通钩子，没有另写一套状态变更。
+- 订单过期：pending 订单超过 `pay.order_expire_minutes` 时，**先查一次单确认未付才**置为 expired（`mark_order_expired`，带 `status = pending` 条件的 UPDATE）。为什么先查单：避免把刚付款、回调还没到的订单过期；查单失败（网络、网关报错）时本轮不过期，下一轮再试。即使在「查单未付」与「置为 expired」之间回调恰好把订单改成 paid，条件 UPDATE 不会命中；若用户在过期之后才付款，回调或下一轮对账会走 `expired → paid`，不丢单。
+- 过期窗口：expired 订单在过期后 24 小时内仍每轮查单，用于捕获「超时后才扫码付款」（支付页没关）的情况；超过窗口不再查，需要管理员人工处理（见 known-issues）。窗口内的查单失败只记 info：下单时网关失败而置为 expired 的订单在网关根本不存在，查单会一直报错，记 warning 会在 24 小时里刷 720 条。
+- 健壮性：单轮总时长上限 `MAX_RUN_SECONDS = 90`（小于调度间隔，超出后剩余订单留到下一轮）；单个订单查单失败或抛出任何异常只记日志、继续下一个；整轮异常被捕获，不抛给调度器；`Pay` 配置不完整（缺 `gateway_url`/`pid`/`key`）时记 warning 后跳过本轮。金额或 `pid` 不符的订单不改状态、也不过期，留给人工核查。
+- 单实例：调度注册用 `max_instances=1, coalesce=True, replace_existing=True`，另有模块级 `_running` 标志（单线程事件循环中检查与置位之间没有 await），上一轮没结束时新一轮直接跳过。任务无条件注册、每轮检查 `pay.status`，运行中打开付费开关不用重启。注册方式与 `sync_mp_download.py` 相同：模块导入时 `scheduler.add_job`，由 `bot/scheduler/__init__.py` 导入（`sched_panel` 启动时 `from bot.scheduler import *`）。
+- 为什么逻辑放在 `bot/payments/reconcile.py`、`bot/scheduler/pay_reconcile.py` 只做注册：`bot/scheduler/__init__.py` 会导入整套依赖 Pyrogram 的任务，放在 `bot/payments` 下才能在 SQLite + 桩模块下单测。
+- **涉及文件**：`bot/payments/service.py`
+- 到账私聊通知：`handle_paid` 本次真正迁移为 paid 后（事务提交之后），先调用到账通知函数，再调用开通钩子。默认实现 `_default_paid_notifier` 用 bot 私聊用户「已收到付款 / 订单号 / 金额 / 正在为你处理，结果会另行通知」。文案只确认收款、不承诺已开通，因为开通在 P5/P6 实现且可能失败后补偿。通知有 15 秒超时（Pyrogram 遇 FloodWait 会就地等待，不能拖住开通钩子），失败只记 warning，不影响订单状态，开通钩子照常执行。回调和对账两条路径都经过 `handle_paid`，幂等命中（`duplicate`）不通知，所以同一订单只通知一次。`set_paid_notifier(fn)` 供测试注入假发送函数，传 `None` 关闭通知。
+- **涉及文件**：`scripts/pay_mysql_reconcile_check.py`
+- 手动 MySQL 验证脚本（不属于 pytest）：真实 MySQL 上对账与回调并发处理同一订单，校验每单只 paid 一次、通知与钩子各一次；以及「对账查单拿到未付旧状态、回调抢先付款」时订单不会被过期。
+
+### 修复
+
+- **涉及文件**：`bot/payments/base.py`（新增 `log_safe`）、`bot/web/api/pay.py`、`bot/payments/service.py`、`bot/payments/epay_gateway.py`
+- 日志注入：`/pay/notify` 在验签之前就把请求里的 `out_trade_no` 原样写进日志，攻击者传入含 `\n` 的订单号即可伪造一行日志。新增 `log_safe(value, limit)`：截断后返回 `repr`，换行、回车等控制字符转义为 `\n`/`\r`/`\xNN`，中文原样保留。回调路由、`service.py`、`reconcile.py` 和 `epay_gateway.py` 中写进日志或异常文本的外部输入（订单号、`trade_no`、`trade_status`、网关 `code`/`msg`、异常文本）全部改用它。`epay_gateway` 抛出的 `PaymentGatewayError` 文本也已转义，因为对账会把它写进日志。
+
+### 测试
+
+- **涉及文件**：`tests/test_pay_reconcile.py`（新增 25 个）、`tests/test_pay_notify.py`（新增 2 个）、`tests/conftest.py`
+- `conftest.py` 新增 autouse fixture `notices`：把到账通知换成记录订单号的假函数，避免测试导入 Pyrogram Client。
+- 覆盖：回调丢失 → 对账后 paid、钩子和通知各一次，再跑一轮不重复；未付未超时保持 pending、超时先查单再 expired、超时阈值取 `order_expire_minutes`；查单报错（`PaymentGatewayError` 和任意异常）不过期且继续处理下一个；过期窗口内已付 → paid、窗口外不查、窗口内查单失败只记 info；金额/`pid` 不符不改订单（已超时也不过期）；开关关闭直接返回不查单；配置不完整跳过；回调在对账查单途中先到 / 对账先于回调 → 都只通知一次；超时订单在查单途中被回调付款不会被过期；通知失败订单仍 paid 且钩子照常调用；通知文案中性；默认通知函数私聊 `order.tg`；单实例（并发第二轮返回 `running`）；数量上限与 pending 优先；时长上限；对账日志中网关 msg 的换行被转义；调度注册参数（interval 120 秒、`max_instances=1`、`coalesce=True`）。
+- 回调日志转义：含 `\n`/`\r\n` 的 `out_trade_no`（验签失败和验签通过两种路径）产生的日志记录都不含换行；回调重复到达只通知一次。
+- 回归确认：把 `pay.py` 的 `log_safe` 临时换回原值、把 `reconcile.py` 的 `log_safe(e)` 换回 `{e}`，对应两个转义测试都失败，恢复后通过。
+
+### 验证
+
+- 本地（Windows，uv `.venv`，Python 3.10，去掉 `uvloop` 的依赖副本）：`.venv/Scripts/python -m pytest -q` → 217 passed（原 190 + 新增 27）。
+- MySQL 实测：在测试服务器的一次性 `mysql:5.7`（5.7.44，数据目录用 tmpfs、不建卷）+ `--rm python:3.10-slim` 容器中运行 `scripts/pay_mysql_reconcile_check.py`，专用 `--internal` docker 网络、不映射端口，迁移从空库升到 `20261209_03`。共运行 6 次，每次全部通过：
+  - race paid：对账与回调各一个线程、用 `threading.Barrier` 同时进入 `handle_paid`，每次 20 轮，每单只 paid 一次、通知 1 次、钩子 1 次；胜出方两边都出现过（例如某次为 `reconcile: 19, notify: 1`，未加 barrier 时为 `notify: 19, reconcile: 1`）。
+  - race expire：已超时 pending 订单，查单返回未付（旧状态）且等回调先付款后才返回，每次 20 轮，最终都是 paid、`expired == 0`、通知 1 次。
+  - expire window：超时未付 → expired；下一轮查单已付 → paid，通知 1 次。
+  - 清理：测试前记录基线（镜像、容器、网络、卷、`/root` 目录、磁盘占用），测试后删除本次的容器、网络 `p4rc-net`、专用目录和本次新拉的 `mysql:5.7`、`python:3.10-slim` 镜像，与基线逐项对比无差异；未触碰机器上的其他容器。
+- 回滚方式：revert 本次提交即可；无数据库迁移、无配置项变更。
+
+### 调查结论
+
+- 对账的 MySQL 并发正确性完全依赖 P3 的行锁和条件 UPDATE；P4 没有新增锁，实测（见上）确认对账 + 回调并发下不重复迁移、不重复通知。
+- 单实例只在进程内生效：多个 bot 进程同时运行时会各自对账，重复查单但不会重复迁移或通知（推断：由行锁和幂等保证，已在双线程并发下实测，未测多进程）。
+
 ## 2026-12-10（P3：订单服务与支付回调）
 
 > 「付费购买注册和续期」8 阶段计划的第 3 阶段：订单服务（下单、到账处理、查单确认）和易支付异步回调 `/pay/notify`。不含定时对账调度（P4）、注册/续期的开通动作和用户面板（P5/P6）、管理面板和文档（P7）。状态：已提交至分支 `feat/pay-p3-notify`，等待 PR 合并，尚未部署；`pay.status` 默认关闭，合并后在开启前运行时行为不变。

@@ -20,7 +20,7 @@ import aiohttp
 
 from bot import LOGGER
 from bot.payments.base import (CREATE_KINDS, CreateResult, PaymentConfigError, PaymentGatewayError,
-                               QueryResult)
+                               QueryResult, log_safe)
 
 SIGN_EXCLUDED = ("sign", "sign_type")
 PAY_TYPES = ("alipay", "wxpay")
@@ -161,19 +161,20 @@ class EpayGateway:
         params["sign"] = sign(params, self._key)
         params["sign_type"] = "MD5"
 
-        LOGGER.info(f"易支付下单 POST {CREATE_PATH} out_trade_no={out_trade_no} type={pay_type} money={money}")
+        LOGGER.info(f"易支付下单 POST {CREATE_PATH} out_trade_no={log_safe(out_trade_no)} type={pay_type} money={money}")
         data = await self._request_json("POST", CREATE_PATH, CREATE_PATH, data=params)
         if not _code_ok(data.get("code")):
             msg = self._redact(data.get("msg", ""))
-            LOGGER.warning(f"易支付下单失败 out_trade_no={out_trade_no} code={data.get('code')!r} msg={msg!r}")
-            raise PaymentGatewayError(f"易支付下单失败: code={data.get('code')!r} msg={msg}")
+            LOGGER.warning(f"易支付下单失败 out_trade_no={log_safe(out_trade_no)} code={log_safe(data.get('code'), 16)} "
+                           f"msg={log_safe(msg, 200)}")
+            raise PaymentGatewayError(f"易支付下单失败: code={log_safe(data.get('code'), 16)} msg={log_safe(msg, 200)}")
         trade_no = data.get("trade_no")
         if _is_empty(trade_no):
             raise PaymentGatewayError("易支付下单返回缺少 trade_no")
         for kind in CREATE_KINDS:
             value = data.get(kind)
             if isinstance(value, str) and value:
-                LOGGER.info(f"易支付下单成功 out_trade_no={out_trade_no} trade_no={trade_no} kind={kind}")
+                LOGGER.info(f"易支付下单成功 out_trade_no={log_safe(out_trade_no)} trade_no={log_safe(trade_no)} kind={kind}")
                 return CreateResult(trade_no=str(trade_no), kind=kind, value=value, raw=data)
         raise PaymentGatewayError("易支付下单返回缺少 payurl/qrcode/urlscheme")
 
@@ -181,22 +182,23 @@ class EpayGateway:
         if not out_trade_no:
             raise ValueError("out_trade_no 不能为空")
         params = {"act": "order", "pid": self.pid, "key": self._key, "out_trade_no": out_trade_no}
-        LOGGER.info(f"易支付查单 GET {QUERY_LOG_PATH} out_trade_no={out_trade_no}")
+        LOGGER.info(f"易支付查单 GET {QUERY_LOG_PATH} out_trade_no={log_safe(out_trade_no)}")
         data = await self._request_json("GET", QUERY_PATH, QUERY_LOG_PATH, params=params)
         if not _code_ok(data.get("code")):
             msg = self._redact(data.get("msg", ""))
-            LOGGER.warning(f"易支付查单失败 out_trade_no={out_trade_no} code={data.get('code')!r} msg={msg!r}")
-            raise PaymentGatewayError(f"易支付查单失败: code={data.get('code')!r} msg={msg}")
+            LOGGER.warning(f"易支付查单失败 out_trade_no={log_safe(out_trade_no)} code={log_safe(data.get('code'), 16)} "
+                           f"msg={log_safe(msg, 200)}")
+            raise PaymentGatewayError(f"易支付查单失败: code={log_safe(data.get('code'), 16)} msg={log_safe(msg, 200)}")
         returned = data.get("out_trade_no")
         if not _is_empty(returned) and str(returned) != out_trade_no:
-            raise PaymentGatewayError(f"易支付查单返回的订单号不一致: {returned!r} != {out_trade_no!r}")
+            raise PaymentGatewayError(f"易支付查单返回的订单号不一致: {log_safe(returned)} != {log_safe(out_trade_no)}")
 
         money = None
         if not _is_empty(data.get("money")):
             try:
                 money = Decimal(str(data["money"])).quantize(CENT, rounding=ROUND_HALF_UP)
             except InvalidOperation:
-                raise PaymentGatewayError(f"易支付查单返回金额不合法: {data['money']!r}") from None
+                raise PaymentGatewayError(f"易支付查单返回金额不合法: {log_safe(data['money'], 32)}") from None
         status = data.get("status")
         try:
             status = None if _is_empty(status) or isinstance(status, bool) else int(status)
