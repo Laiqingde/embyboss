@@ -1,6 +1,7 @@
 """
 启动导入检查（P7，手动运行，不属于 pytest）：用假配置按 main.py 的顺序导入全部模块，确认 Bot 能启动到注册完所有
-handler 为止（不调用 bot.run()，不连 Telegram），数据库迁移升到最新，并打印 P7 新增的处理器是否已注册。
+handler 为止（不调用 bot.run()，不连 Telegram），数据库迁移升到最新，并打印 P7 新增的处理器是否已注册，
+以及 PR #9「支付设置只限 owner」的过滤器挂载是否正确。
 
 用法（在一次性容器里，源码目录为当前目录，MySQL 可连）：
     DB_HOST=mysql DB_USER=root DB_PWD=... DB_NAME=embyboss python scripts/startup_import_check.py
@@ -19,7 +20,26 @@ P7_HANDLERS = {
     "pay_find_order", "pay_order_cmd", "pay_gateway_query", "pay_retry_fulfill",
     "pay_cancel_order", "pay_register_confirm", "pay_register_redo",
     "get_update_bot", "confirm_update_bot", "cancel_update_bot",
+    "pay_settings_owner_only",  # PR #9
 }
+# PR #9：这三个只允许 owner（过滤器里有 owner_on_filter）；pay_settings_owner_only 给非 owner 管理员提示（有 ~owner_on_filter）
+OWNER_ONLY_HANDLERS = {"pay_settings_panel", "pay_settings_toggle", "pay_settings_set"}
+
+
+# 遍历 Pyrogram 组合过滤器（AndFilter/OrFilter 的 base/other，InvertFilter 的 base），返回 (过滤器, 是否在取反之下)。
+def walk_filters(f, inverted=False):
+    yield f, inverted
+    for attr in ("base", "other"):
+        child = getattr(f, attr, None)
+        if child is not None:
+            yield from walk_filters(child, inverted ^ (type(f).__name__ == "InvertFilter" and attr == "base"))
+
+
+def owner_filter_usage(handler, owner_filter):
+    """返回 (是否直接使用 owner_on_filter, 是否使用 ~owner_on_filter)。"""
+    found = list(walk_filters(handler.filters)) if handler.filters is not None else []
+    return (any(f is owner_filter and not inv for f, inv in found),
+            any(f is owner_filter and inv for f, inv in found))
 
 
 def write_config():
@@ -52,6 +72,15 @@ def main():
     names = {getattr(h, "original_callback", h.callback).__name__ for h in handlers}
     missing = sorted(P7_HANDLERS - names)
 
+    from bot.func_helper.filters import owner_on_filter
+    by_name = {getattr(h, "original_callback", h.callback).__name__: h for h in handlers}
+    owner_wiring = {}
+    for name in sorted(OWNER_ONLY_HANDLERS | {"pay_settings_owner_only"}):
+        h = by_name.get(name)
+        owner_wiring[name] = owner_filter_usage(h, owner_on_filter) if h is not None else None
+    owner_ok = (all(owner_wiring[n] == (True, False) for n in OWNER_ONLY_HANDLERS)
+                and owner_wiring["pay_settings_owner_only"] == (False, True))
+
     from sqlalchemy import inspect, text
     from bot.sql_helper import engine
     with engine.connect() as conn:
@@ -72,10 +101,13 @@ def main():
         "fulfill_hooks": hooks,
         "scheduler_has_pay_reconcile": "pay_reconcile" in jobs,
         "scheduler_has_update_bot": "update_bot" in jobs,
+        # PR #9：[直接用 owner_on_filter, 用 ~owner_on_filter]
+        "owner_only_filters": {k: list(v) if v else None for k, v in owner_wiring.items()},
+        "owner_only_filters_ok": owner_ok,
     }
     print("IMPORT_CHECK " + json.dumps(report, ensure_ascii=False))
     ok = (not missing and version == "20261210_04" and report["pay_order_has_p5_columns"]
-          and hooks == ["register", "renew"] and report["scheduler_has_pay_reconcile"])
+          and hooks == ["register", "renew"] and report["scheduler_has_pay_reconcile"] and owner_ok)
     print("IMPORT_CHECK_RESULT " + ("OK" if ok else "FAIL"))
     sys.exit(0 if ok else 1)
 
