@@ -185,8 +185,10 @@ def env(monkeypatch, db, pay):
     monkeypatch.setitem(sys.modules, "bot.func_helper.pay_register_input", None)
     input_mod = _load("bot.func_helper.pay_register_input", "bot/func_helper/pay_register_input.py")
     register_flow.pending_inputs.clear()
+    register_flow.pending_confirms.clear()
     yield Env(queue_mod, input_mod, emby, fake_bot, open_cfg, edits)
     register_flow.pending_inputs.clear()
+    register_flow.pending_confirms.clear()
 
 
 @pytest.fixture
@@ -402,9 +404,31 @@ def test_create_failure_keeps_paid_and_resubmit(env, db):
     assert get_user(TG).name == "alice2"
 
 
-async def _input_and_wait(env, msg):
+class FakeCall:
+    """确认/重新输入按钮的回调桩（P7）。"""
+
+    def __init__(self, data, tg=TG, message=None):
+        self.data = data
+        self.from_user = types.SimpleNamespace(id=tg)
+        self.message = message if message is not None else StatusMsg()
+        self.answers = []
+
+    async def answer(self, text, show_alert=False):
+        self.answers.append((text, show_alert))
+
+
+def confirm_call(tg=TG):
+    item = register_flow.pending_confirms._data.get(tg)
+    token = item.token if item is not None else "deadbeef"
+    return FakeCall(register_flow.confirm_callback(token), tg=tg)
+
+
+# 发送开通信息并（P7 起）点「✅ 确认开通」，等待注册队列处理完。confirm=False 时只发送、不确认。
+async def _input_and_wait(env, msg, confirm=True):
     fresh_queue(env)
     await env.input_mod.handle_register_input(msg)
+    if confirm and register_flow.pending_confirms.has(msg.from_user.id):
+        await env.input_mod.handle_register_confirm(confirm_call(msg.from_user.id))
     await env.queue()._queue.join()
 
 

@@ -88,3 +88,18 @@ def payment_message(started, kind: str = "renew") -> PaymentMessage:
     else:
         lines.append("付款成功后会自动续期并私聊通知你，无需其他操作。")
     return PaymentMessage(text="\n".join(lines), url=url, qr_content=qr)
+
+
+# 待支付提示里的「❌ 取消订单」（P7，续期与注册共用）：paycancel-{out_trade_no}
+CB_CANCEL_PREFIX = "paycancel-"
+
+
+def cancel_callback(out_trade_no: str) -> str:
+    return f"{CB_CANCEL_PREFIX}{out_trade_no}"
+
+
+def parse_cancel_callback(data: str) -> Optional[str]:
+    if not isinstance(data, str) or not data.startswith(CB_CANCEL_PREFIX):
+        return None
+    no = data[len(CB_CANCEL_PREFIX):]
+    return no if no.isalnum() and len(no) <= 64 else None

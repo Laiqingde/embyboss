@@ -399,3 +399,56 @@ async def confirm_by_query(out_trade_no: str, gateway: Optional[PaymentGateway] 
                        f"money={q.money} amount={order.amount}")
         return RESULT_AMOUNT_MISMATCH
     return await handle_paid(out_trade_no, q.trade_no, q.money, q.pay_type, q.raw, SOURCE_RECONCILE)
+
+
+# ---------- 用户取消待支付订单（P7） ----------
+
+CANCEL_OK = "cancelled"            # pending -> expired
+CANCEL_PAID = "paid"               # 查单发现已付款，已走到账流程（或之前已到账），不能取消
+CANCEL_NOT_FOUND = "not_found"     # 订单不存在或不属于该用户
+CANCEL_NOT_PENDING = "not_pending"  # 订单已不是 pending（已过期、已取消、已付款）
+CANCEL_UNKNOWN = "unknown"         # 查单失败或金额/pid 不符，无法确认未付款，本次不取消
+
+
+# 用户主动取消自己的待支付订单。先查一次单：已付款就走到账流程（confirm_by_query → handle_paid，复用幂等和开通钩子）
+# 并拒绝取消；查单失败或金额/pid 不符时不取消（宁可让订单按时过期，也不把可能已付款的订单关掉）；确认未付款才用
+# 带状态条件的 UPDATE 把 pending 改为 expired。即使取消后用户才付款，回调或对账（过期窗口内）仍会走 expired -> paid，不丢单。
+# 返回 (CANCEL_*, 订单快照)。
+async def cancel_order(tg: int, out_trade_no: str,
+                       gateway: Optional[PaymentGateway] = None) -> Tuple[str, Optional[PayOrder]]:
+    order = await asyncio.to_thread(sql_order.get_order, out_trade_no)
+    if order is None or order.tg != tg:
+        return CANCEL_NOT_FOUND, None
+    if order.status in (STATUS_PAID, STATUS_FULFILLED):
+        return CANCEL_PAID, order
+    if order.status != STATUS_PENDING:
+        return CANCEL_NOT_PENDING, order
+    try:
+        result = await confirm_by_query(out_trade_no, gateway=gateway)
+    except Exception as e:  # noqa: BLE001  查单失败：无法确认未付款，不取消
+        LOGGER.warning(f"取消订单前查单失败，不取消 out_trade_no={log_safe(out_trade_no)} tg={tg}: {type(e).__name__}")
+        return CANCEL_UNKNOWN, order
+    if result in OK_RESULTS:
+        LOGGER.info(f"用户取消订单时查单发现已付款 out_trade_no={log_safe(out_trade_no)} tg={tg} result={result}")
+        return CANCEL_PAID, order
+    if result != RESULT_NOT_PAID:
+        return CANCEL_UNKNOWN, order
+    if await asyncio.to_thread(sql_order.mark_order_expired, out_trade_no):
+        LOGGER.info(f"用户取消订单 out_trade_no={log_safe(out_trade_no)} tg={tg}")
+        return CANCEL_OK, order
+    # 条件 UPDATE 没命中：查单之后状态被回调/对账改了，以最新状态为准
+    latest = await asyncio.to_thread(sql_order.get_order, out_trade_no)
+    if latest is not None and latest.status in (STATUS_PAID, STATUS_FULFILLED):
+        return CANCEL_PAID, latest
+    return CANCEL_NOT_PENDING, latest or order
+
+
+def cancel_result_text(result: str, order: Optional[PayOrder]) -> str:
+    no = order.out_trade_no if order is not None else ""
+    return {
+        CANCEL_OK: f"✅ 订单已取消\n订单号：`{no}`\n如已在支付页面付款，请联系管理员并提供订单号。",
+        CANCEL_PAID: f"💰 该订单已付款，不能取消，正在为你处理（结果会另行通知）。\n订单号：`{no}`",
+        CANCEL_NOT_FOUND: "⚠️ 没有找到这笔订单。",
+        CANCEL_NOT_PENDING: f"ℹ️ 该订单已不是待支付状态（已过期或已取消），无需取消。\n订单号：`{no}`",
+        CANCEL_UNKNOWN: f"⚠️ 暂时无法确认支付状态，本次没有取消。请稍后再试；未支付的订单到期会自动关闭。\n订单号：`{no}`",
+    }.get(result, "⚠️ 取消失败，请稍后再试。")
