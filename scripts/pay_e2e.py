@@ -11,6 +11,7 @@ E2E_TELEGRAM=real 时不跑场景、不替换客户端：用真实测试 Bot 的
 由人在 Telegram 上点面板，付款用模拟网关的 POST /_mock/pay（见文档）。该模式尚未实测（没有测试 Bot token）。
 
 输出：每个场景一行 `RESULT <编号> PASS|FAIL <名称> | <细节>`，最后一行 `SUMMARY`；结果 JSON 写到 $E2E_OUT/results.json。
+退出码：全部 PASS 为 0，任一项（含 KEY 检查）FAIL 为 1，驱动自身异常为 2。
 """
 import asyncio
 import importlib
@@ -736,9 +737,21 @@ async def main():
     if out:
         Path(out, "results.json").write_text(json.dumps(RESULTS, ensure_ascii=False, indent=2), encoding="utf-8")
     await emby.close()
+    return exit_code(RESULTS)
+
+
+def exit_code(results):
+    """全部 PASS（且至少有一项）返回 0，否则 1。"""
+    return 0 if results and all(r["result"] == "PASS" for r in results) else 1
 
 
 if __name__ == "__main__":
     loop = asyncio.get_event_loop()
-    loop.run_until_complete(main())
-    os._exit(0)  # 调度器、uvicorn、注册队列 worker 都在后台，直接退出
+    try:
+        code = loop.run_until_complete(main())
+    except BaseException:  # noqa: BLE001
+        traceback.print_exc()
+        code = 2
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)  # 调度器、uvicorn、注册队列 worker 都在后台，直接退出；os._exit 不会自动刷新缓冲区

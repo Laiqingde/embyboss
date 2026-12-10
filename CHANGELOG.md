@@ -36,7 +36,37 @@
 ### 文档
 
 - 新增 `docs/deploy-206.md`：服务器目录布局、镜像名、构建方式、升级步骤、本次备份清单和回滚命令。
-- `docs/known-issues.md` 登记：media206 的 compose 健康检查命令里有明文数据库 root 密码。
+- `docs/known-issues.md` 登记两项：
+  1. media206 的 compose 健康检查命令里有明文数据库 root 密码（本次未改，修改需重建 `mysql57_sakura`）。
+  2. media206 重建 Bot 容器后 session 丢失（session 文件不在挂载目录），群 peer 要等群里第一条更新后才恢复。
+- `docs/deploy-206.md` 的数据库整体恢复命令改为显式指定库名 `embyboss2`、密码用容器内 `MYSQL_PWD` 传递（不在命令行用 `-p`）。本次 dump 用 `--databases` 导出、自带 `USE`，原命令可用；改动是为了兼容不带 `USE` 的单库 dump，并避免密码进入进程列表。
+
+## 2026-12-10（模拟环境联调工具修正：PR #10 评审问题）
+
+> 修 PR #10（已合并）评审提出的 5 个问题。状态：已提交至分支 `fix/pay-e2e-tooling`，等待 PR 合并。只改测试工具和文档，不改业务代码；未在测试服务器上重跑（验证见下）。
+
+### 修复
+
+- **涉及文件**：`scripts/pay_e2e/run.sh`、`docs/payment.md`
+- 基线与文档顺序矛盾：9.2 节要求先把源码上传到 `/root/pay-e2e/src` 再 `baseline`，而基线快照的 `/root` 列表没排除 `pay-e2e`，`down` 删掉目录后 `verify` 必报 FAIL。保留文档顺序（`run.sh` 本就要从 `$BASE/src` 复制出来），改为快照排除 `$BASE` 的目录名，`verify` 另行检查 `$BASE` 已不存在。为什么不改成先 baseline 再上传：`run.sh` 放在源码里，先上传才拿得到脚本。
+- `test` 有场景失败也以 0 退出：`scripts/pay_e2e.py` 原来固定 `os._exit(0)`，`run.sh` 的管道末尾又是 `|| true`。现在驱动全部 PASS 退出 0、有 FAIL（含 KEY 检查）退出 1、自身异常退出 2；`run.sh test` 取管道第一段的退出码（`PIPESTATUS[0]`，因为 grep 无匹配也返回非 0），驱动非 0 或 `KEY_SCAN FAIL` 时以 1 退出，并补一行 `DRIVER FAIL`。`verify` 失败时也改为退出 1。
+- 密钥出现在宿主机进程列表：`bot_env` 用 `docker exec -e E2E_DB_PWD=... -e E2E_PAY_KEY=...` 传值，MySQL 容器、模拟网关的 `docker run -e`、`mysqladmin -p<密码>`、`emby_init.py` 的密码参数、写回 API key 的 `sed -i`、`KEY_SCAN` 的 `grep -F <key>` 同样把密钥放进了命令行。全部改为：`docker run/exec --env-file` 读 `$BASE` 下按用途拆分的 env 文件（`umask 077` 写入），MySQL 客户端用容器内 `MYSQL_PWD`，`emby_init.py` 从环境变量 `EMBY_ADMIN_PASSWORD` 读密码，API key 用 shell 内建 `printf` 写回，`KEY_SCAN` 用 `grep -f` 从进程替换读模式。
+- `PAY_E2E_BASE` 设错会让 `down` 误删：新增 `check_base`，`down` 前只接受 `/root/` 下一级、名字以 `pay-e2e` 开头的目录，否则报错退出，不删除任何东西。
+
+### 修改
+
+- **涉及文件**：`scripts/pay_e2e/run.sh`、`docs/payment.md`
+- Emby 镜像从 `emby/embyserver:latest` 锁定为 `emby/embyserver:4.10.3.0`（PR #10 实测通过的版本），避免上游更新后联调结果不可复现。
+- **涉及文件**：`scripts/pay_e2e/emby_init.py`：管理员密码改从环境变量 `EMBY_ADMIN_PASSWORD` 读取，不再接受第三个命令行参数。
+
+### 验证（本机 Windows Git Bash，未上测试服务器）
+
+- `bash -n scripts/pay_e2e/run.sh`、`python -m py_compile scripts/pay_e2e.py scripts/pay_e2e/emby_init.py` 通过。
+- 用 docker 替身脚本（记录参数、按变量模拟驱动退出码和日志泄露）、把 `/root` 替换为临时目录跑 `run.sh`：驱动 0 / 无泄露 → 退出 0；驱动 1 → 退出 1 并输出 `DRIVER FAIL`；驱动 0 / 日志含 key → `KEY_SCAN FAIL` 退出 1；驱动 2 / 含 key → 退出 1。替身记录的全部 docker 参数中没有出现任何密钥。
+- 先建 `$BASE/src` 再 `baseline` → 基线 `/root` 列表不含 `pay-e2e`；未 `down` 时 `verify` 报「残留目录」退出 1；`down` 后 `verify` 输出 `VERIFY PASS` 退出 0。
+- `check_base`：`/root/pay-e2e`、`/root/pay-e2e-x` 允许；`/root`、`/tmp/pay-e2e`、`/root/pay-e2e/../etc`、`/root/other`、`/root/pay-e2e/sub` 拒绝。
+- `exit_code()` 用 AST 单独取出验证：全 PASS → 0，含 FAIL / KEY FAIL / 空结果 → 1。
+- 证据局限：Windows 文件系统不体现 `umask 077`，env 文件权限 600 是按 Linux 行为推断，需在测试服务器上首次运行时用 `ls -l /root/pay-e2e/*.env` 确认；`docker exec --env-file` 需 Docker 18.06 及以上（推断，测试服务器版本未核对）；替身测试不覆盖真实 docker、MySQL 和 Emby，下次在测试服务器联调时会实际走一遍。
 
 ## 2026-12-10（付费功能模拟环境端到端联调）
 

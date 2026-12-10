@@ -84,5 +84,9 @@ docker logs -f embybot2
 
 ```bash
 gunzip -c /home/embyboss-backup-20261210/embyboss2-20261210.sql.gz | \
-  docker exec -i mysql57_sakura sh -c 'exec mysql -uroot -p"$MYSQL_ROOT_PASSWORD"'
+  docker exec -i mysql57_sakura sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot embyboss2'
 ```
+
+- 密码用容器内环境变量 `MYSQL_PWD` 传给客户端，不出现在 `-p` 命令行参数里（不进进程列表）。
+- 显式指定库名 `embyboss2`：本次 dump 用 `mysqldump --databases embyboss2` 导出，文件开头自带 `CREATE DATABASE IF NOT EXISTS` 和 ``USE `embyboss2` ``（已核对），不指定库名也能导入；但单库方式（`mysqldump embyboss2`）导出的文件没有 `USE`，不指定库名会报 `No database selected`。写上库名后两种 dump 都适用。
+- 这份 dump 只包含旧的 5 张表（每张表先 `DROP TABLE IF EXISTS` 再重建），不会删除迁移新增的 4 张表。
