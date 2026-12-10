@@ -68,3 +68,18 @@ def notices():
     old = service.set_paid_notifier(fake_notify)
     yield sent
     service.set_paid_notifier(old)
+
+
+@pytest.fixture(autouse=True)
+def messages():
+    """把通用私聊发送（P5 开通结果等）换成记录 (tg, text) 的假函数。"""
+    from bot.payments import service
+
+    sent = []
+
+    async def fake_send(tg, text):
+        sent.append((tg, text))
+
+    old = service.set_user_messenger(fake_send)
+    yield sent
+    service.set_user_messenger(old)

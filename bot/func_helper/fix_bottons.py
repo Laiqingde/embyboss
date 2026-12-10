@@ -7,6 +7,8 @@ from bot import chanel, main_group, bot_name, extra_emby_libs, tz_id, tz_ad, tz_
 from bot.func_helper import nezha_res
 from bot.func_helper.emby import emby
 from bot.func_helper.utils import members_info
+from bot.payments import service as pay_service
+from bot.payments.renew_flow import CB_START as PAY_RENEW_CB, pay_renew_visible
 
 cache = Cache()
 
@@ -61,6 +63,9 @@ def members_ikb(is_admin: bool = False, account: bool = False) -> InlineKeyboard
                     [('🎬 显示/隐藏', 'embyblock'), ('⭕ 重置密码', 'reset')],
                     [('💖 我的收藏', 'my_favorites'),('💠 我的设备', 'my_devices')],
                     ]
+        # 付费续期按钮（P5）：只在付费开关打开时显示（此分支本身只对已有 Emby 账户的用户）
+        if pay_renew_visible(pay_service.pay_config(), True):
+            normal.append([('💳 购买续期', PAY_RENEW_CB)])
         if moviepilot.status:
             normal.append([('🍿 点播中心', 'download_center')])
         normal.append([('♻️ 主界面', 'back_start')])

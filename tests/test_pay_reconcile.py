@@ -385,4 +385,8 @@ def test_scheduler_registration(monkeypatch):
     assert func is mod.pay_reconcile and trigger == "interval"
     assert kwargs["seconds"] == reconcile.RECONCILE_INTERVAL_SECONDS == 120
     assert kwargs["max_instances"] == 1 and kwargs["coalesce"] is True and kwargs["id"] == "pay_reconcile"
+    # P5：导入时注册 renew 开通钩子
+    from bot.payments import entitlements
+    assert service.get_fulfiller("renew") is entitlements.fulfill_renew
+    service.unregister_fulfiller("renew")
     monkeypatch.delitem(sys.modules, "bot.scheduler.pay_reconcile", raising=False)

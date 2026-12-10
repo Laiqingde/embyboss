@@ -2,7 +2,7 @@
 兑换注册码exchange
 """
 import random
-from datetime import timedelta, datetime
+from datetime import datetime
 
 from bot import bot, _open, LOGGER, bot_photo, ranks
 from bot.schemas import Yulv
@@ -10,6 +10,7 @@ from bot.func_helper.emby import emby
 from bot.func_helper.concurrency import get_user_lock
 from bot.func_helper.fix_bottons import register_code_ikb
 from bot.func_helper.msg_utils import sendMessage, sendPhoto
+from bot.payments.entitlements import enable_emby_account, renew
 from bot.sql_helper.sql_code import Code
 from bot.sql_helper.sql_emby import sql_get_emby, Emby
 from bot.sql_helper import Session
@@ -97,24 +98,16 @@ def _redeem_renew_code_atomic(register_code: str, user_id: int):
         code.used = user_id
         code.usedtime = now
 
-        current_ex = user.ex or now
-        expired = now > current_ex
-        if expired:
-            ex_new = now + timedelta(days=code.us)
-            if user.lv == 'c':
-                user.lv = 'b'
-        else:
-            ex_new = current_ex + timedelta(days=code.us)
-
-        user.ex = ex_new
+        # 到期顺延 / 过期从现在起算 / lv c→b：与付费续期共用 entitlements.renew（P5 抽取，行为不变）
+        outcome = renew(user_id, code.us, session=session, now=now)
         session.commit()
         return {
             "status": "ok",
             "issuer_tg": code.tg,
             "days": code.us,
-            "ex_new": ex_new,
-            "embyid": user.embyid,
-            "restore_policy": expired,
+            "ex_new": outcome.ex_new,
+            "embyid": outcome.embyid,
+            "restore_policy": outcome.expired,
         }
 
 
@@ -184,7 +177,7 @@ async def rgs_code(_, msg, register_code):
 
             if result["restore_policy"]:
                 try:
-                    await emby.emby_change_policy(emby_id=result["embyid"], disable=False)
+                    await enable_emby_account(result["embyid"])
                 except Exception as e:
                     LOGGER.error(f"【续期码】恢复账户策略失败: {e}")
 
