@@ -139,6 +139,26 @@ def get_timeout_pending_orders(expire_minutes: int, now: Optional[datetime] = No
                 .all())
 
 
+# 对账候选（P4）：全部 pending（最早创建的在前），再补 expired_at >= expired_since 的 expired（最近过期的在前），
+# 合计不超过 limit。pending 优先：它们既可能丢了回调，也要靠对账判断是否过期。
+def get_reconcile_candidates(expired_since: datetime, limit: int = 50) -> List[PayOrder]:
+    with Session() as session:
+        pending = (session.query(PayOrder)
+                   .filter(PayOrder.status == STATUS_PENDING)
+                   .order_by(PayOrder.created_at)
+                   .limit(limit)
+                   .all())
+        rest = limit - len(pending)
+        expired = []
+        if rest > 0:
+            expired = (session.query(PayOrder)
+                       .filter(PayOrder.status == STATUS_EXPIRED, PayOrder.expired_at >= expired_since)
+                       .order_by(PayOrder.expired_at.desc())
+                       .limit(rest)
+                       .all())
+        return pending + expired
+
+
 # 条件 UPDATE：仅当当前状态为 from_status 时改为 to_status，返回是否命中 1 行。
 def _transition(session, out_trade_no: str, from_status: str, to_status: str, **values) -> bool:
     result = session.execute(

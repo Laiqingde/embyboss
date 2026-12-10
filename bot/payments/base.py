@@ -3,7 +3,7 @@
 """
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Optional, Protocol, runtime_checkable
+from typing import Any, Optional, Protocol, runtime_checkable
 
 PAY_URL = "payurl"
 QRCODE = "qrcode"
@@ -52,3 +52,12 @@ class PaymentGateway(Protocol):
 
     async def query_order(self, out_trade_no: str) -> QueryResult:
         ...
+
+
+# 外部输入（订单号、trade_no、网关 msg、异常文本）写日志前转义：控制字符（含 \r \n）转成 \xNN 形式并截断，
+# 防止伪造日志行。返回带引号的 repr，便于看出原值是否含空白。
+def log_safe(value: Any, limit: int = 128) -> str:
+    text = str(value)
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return repr(text)

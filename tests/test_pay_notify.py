@@ -175,3 +175,22 @@ def test_notify_logs_no_sign_or_query(db, pay, client, caplog):
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert o.out_trade_no in text
     assert params["sign"] not in text and KEY not in text and "sign=" not in text
+
+
+def test_notify_log_escapes_newline_in_out_trade_no(db, pay, client, caplog):
+    forged = "X\nINFO 伪造日志行\r\nY"
+    with caplog.at_level(logging.DEBUG):
+        r = client.get("/pay/notify", params=notify_params(forged, key="WRONGKEY"))
+        client.get("/pay/notify", params=notify_params(forged))  # 验签通过、订单不存在，走到 handle_paid 的日志
+    assert r.text == "fail"
+    msgs = [rec.getMessage() for rec in caplog.records]
+    assert msgs and all("\n" not in m and "\r" not in m for m in msgs)
+    assert any("X\\nINFO" in m for m in msgs)
+
+
+def test_notify_paid_sends_notice_once(db, pay, client, hooks, notices):
+    o = new_order(db)
+    params = notify_params(o.out_trade_no)
+    client.get("/pay/notify", params=params)
+    client.get("/pay/notify", params=params)
+    assert notices == [o.out_trade_no] and hooks == [o.out_trade_no]

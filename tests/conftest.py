@@ -53,3 +53,18 @@ def _enable_bot_logger():
     logger = logging.getLogger("bot-test")
     logger.disabled = False
     yield
+
+
+@pytest.fixture(autouse=True)
+def notices():
+    """把到账私聊通知换成记录调用的假发送函数（真实实现要导入 Pyrogram Client），返回已通知的订单号列表。"""
+    from bot.payments import service
+
+    sent = []
+
+    async def fake_notify(order):
+        sent.append(order.out_trade_no)
+
+    old = service.set_paid_notifier(fake_notify)
+    yield sent
+    service.set_paid_notifier(old)
