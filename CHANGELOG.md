@@ -8,8 +8,8 @@
 
 ### 排查结论（只读，改动前）
 
-- Bot 用 `susu` 连 `mysql:3306`（compose 网络 `embyboss_default`，192.168.96.0/20），不经过宿主 13398。
-- 13398 无人使用：`ss -tnp` 无连接；`performance_schema.accounts` 自 5 周前启动以来只有 `root@127.0.0.1`（331369 次，与容器内每 10 秒一次的健康检查数量吻合）、`susu@192.168.96.2`（Bot，752 次）、`root@localhost`（22 次）和未认证连接 212 次（`Aborted_connects`=185，推断为公网扫描）；没有来自宿主网关或外部 IP 的成功登录。其他容器 inspect、宝塔 vhost/nginx 配置、`/home` 下 yml/json/env 均未引用（`/home/embyboss2` 是未运行的旧项目，用自己的 3318）。
+- Bot 用 `susu` 连 `mysql:3306`（compose 网络 `embyboss_default`），不经过宿主 13398。
+- 13398 无人使用：`ss -tnp` 无连接；`performance_schema.accounts` 自 5 周前启动以来只有 `root@127.0.0.1`（331369 次，与容器内每 10 秒一次的健康检查数量吻合）、`susu@<Bot 容器地址>`（752 次）、`root@localhost`（22 次）和未认证连接 212 次（`Aborted_connects`=185，推断为公网扫描）；没有来自宿主网关或外部 IP 的成功登录。其他容器 inspect、宝塔 vhost/nginx 配置、`/home` 下 yml/json/env 均未引用（`/home/embyboss2` 是未运行的旧项目，用自己的 3318）。
 - `root@'%'`、`root@localhost`、`susu` 三者密码相同，并与 `config.json` 的 `db_pwd`、compose 的 `MYSQL_PASSWORD`/`MYSQL_ROOT_PASSWORD`/健康检查明文相同，即 Bot 密码也已明文暴露。
 - `skip_name_resolve=ON`：原健康检查 `-h 127.0.0.1` 走 TCP，实际匹配的是 `root@'%'`；删除 `root@'%'` 必须同时把健康检查改为 socket（`-h localhost`）。另：`mysqladmin ping` 认证失败也返回 0，所以 healthy 不能证明密码正确，本次另行用新密码登录验证。
 
@@ -27,7 +27,7 @@
 - 新 root 密码经 socket 登录 `current_user()=root@localhost`；新 susu 密码登录并可查 `embyboss2.emby`。
 - Bot 日志：`数据库迁移完成，当前已升级到最新版本`、API 服务启动、`初始化 命令显示 done`，无数据库错误；`peer 预热失败` 警告与之前两次重建时相同（已登记）。
 - 行数与备份一致：Rcode 1956、emby 2912、emby2 44。`mysql.user` 只剩 `root@localhost`、`susu@%`、`mysql.session`、`mysql.sys`。
-- 宿主只监听 `127.0.0.1:13398`；从两台外部服务器连 206:13398 均 `Connection refused`，同时对照端口 2222 能收到 SSH 握手。本机 Windows 测试无效：本机代理对任意端口都假握手（13397、45678 也显示 open），不作为证据。
+- 宿主只监听 `127.0.0.1:13398`；从两台外部服务器连 media206 的 13398 均 `Connection refused`，同时对照端口 2222 能收到 SSH 握手。本机 Windows 测试无效：本机代理对任意端口都假握手（13397、45678 也显示 open），不作为证据。
 - 事件：mysql 重建后第一次等待 90 秒未 healthy，脚本按设计停止（Bot 未重建）；查明是启动慢（entrypoint 启动 → 切换用户约 60 秒 → ready 约 90 秒），不是认证失败，继续等待后约 2.5 分钟 healthy。Bot 不可用时间约 20:48–20:51。
 
 ### 备份与回滚
@@ -48,7 +48,16 @@ docker compose up -d --no-deps --force-recreate embybot
 ### 文档
 
 - `docs/deploy-206.md`：布局表新增端口、账号、`.env` 说明；注意事项新增 `.env`、登录方式、mysql 启动耗时、旧 config 备份 `db_pwd` 失效。
-- `docs/known-issues.md`：删除「compose 健康检查命令里有明文数据库 root 密码」（已修复）；新增「config.json 和旧备份所有用户可读」「susu 的 host 仍为 '%'」。
+- `docs/known-issues.md`：删除「compose 健康检查命令里有明文数据库 root 密码」（已修复）；新增「susu 的 host 仍为 '%'」；新增 config 权限条目，现已改为「docker-compose.yml 备份所有用户可读」（config 部分已修复，见下）。
+
+### 追加：config.json 权限收紧（同日，加固之后）
+
+- **涉及**：media206 `/home/embyboss/config.json`、`config.json.bak-20261210`、`config.json.bak-codex-20260802-205930`、`config.json.bak-pay-20261210-200703`。
+- 为什么：这些文件含 `bot_token`、数据库密码和支付 key 字段，原来是 755，宿主上所有用户都能读。
+- 前提核对：`embybot2` 的 `Config.User` 为空，容器内 `id` 和 PID 1（`python3 main.py`）都是 uid 0；`docker info` 的安全选项里没有 userns；`config.json` 以可写 bind mount 挂到 `/app/config.json`。容器内 root 就是宿主 root，所以 600 不影响读写。
+- 变更：以上文件 `chmod 600`。Bot 未重启。`docker exec embybot2` 用 Python 读取 `/app/config.json` 成功（55 个键），`os.access(W_OK)` 为 True。改前权限记录在 `/home/embyboss-backup-20261210/mysql-harden/perms-before-chmod.txt`，回滚为 `chmod 755 <文件>`。
+- 重启后权限不会回退：`save_config()` 用 `open("config.json", "w")` 原地覆盖写（`bot/schemas/schemas.py:288`），不改变已有文件的权限和 inode（依据代码，未实测重启）。
+- 未改：`docker-compose.yml.bak*` 仍是 755，内含已失效的旧数据库密码，已登记到 known-issues。
 
 ## 2026-12-10（生产部署：media206 的 Bot 切换到本 fork master 926110f）
 
