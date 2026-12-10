@@ -207,12 +207,12 @@
 - 触发条件：`requirements.txt` 中的 `uvloop~=0.17.0` 不支持 Windows；`requirements-dev.txt` 现在 `-r requirements.txt`，在 Windows 上同样会失败。
 - 处理建议：Windows 上先用去掉 `uvloop` 的副本安装运行时依赖，再装 `pytest`、`aioresponses`；或给 `uvloop` 加环境标记 `; sys_platform != "win32"`（需先确认 requirements.txt 的 UTF-16 编码改动不影响 Docker 构建）。
 
-## media206：部署目录的 docker-compose.yml 备份所有用户可读
+## media206：部署目录的配置文件和备份曾经所有用户可读（已修复）
 
-- 影响范围：media206 `/home/embyboss/docker-compose.yml.bak*`（权限 755）。它们含有加固前的数据库明文密码。
-- 现状：`config.json` 和所有 `config.json.bak*` 原来也是 755（2026-12-10 MySQL 加固时发现），已于同日改为 600，**已修复**：先确认 `embybot2` 内进程以 root（uid 0）运行、Docker 未启用 userns-remap、`config.json` 以可写 bind mount 挂到 `/app/config.json`，改权限后不重启 Bot，用 `docker exec` 确认容器内仍能读取和写入。改前权限记录在 `/home/embyboss-backup-20261210/mysql-harden/perms-before-chmod.txt`，回滚为 `chmod 755 <文件>`。
-- 遗留：compose 备份里的旧密码已经失效（root、susu 都已更换，`root@'%'` 已删除），暴露面有限，所以本次未改它们的权限。
-- 处理建议：`chmod 600 /home/embyboss/docker-compose.yml.bak*`。这些文件不挂进任何容器，改权限没有副作用。
+- 影响范围：media206 `/home/embyboss/` 下的 `config.json`、`config.json.bak*`、`docker-compose.yml`、`docker-compose.yml.bak*`，原来都是 755（2026-12-10 MySQL 加固时发现）。`config.json` 含 `bot_token`、数据库密码和支付 key 字段；旧 `.bak` 文件含加固前的数据库明文密码（这些旧密码已经失效：root、susu 都已更换，`root@'%'` 已删除）。
+- 现状：2026-12-10 已把上述 8 个文件全部改为 600，**已修复**。改 `config.json` 前先确认 `embybot2` 内进程以 root（uid 0）运行、Docker 未启用 userns-remap、`config.json` 以可写 bind mount 挂到 `/app/config.json`；改完不重启 Bot，用 `docker exec` 确认容器内仍能读写。`docker-compose.yml` 只由宿主 root 执行的 `docker compose` 读取，改后 `docker compose config` 正常，两个容器的运行状态不受影响。目录里的 `.env` 本来就是 600。
+- 回滚：改前权限记录在 `/home/embyboss-backup-20261210/mysql-harden/perms-before-chmod.txt`，执行 `chmod 755 <文件>` 即可恢复。
+- 处理建议：以后在该目录新建备份文件时用 `cp -p` 或在 `umask 077` 下创建，避免权限再次放宽。
 
 ## media206：Bot 账号 susu 的 host 仍为 '%'
 

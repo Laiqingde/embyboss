@@ -48,16 +48,17 @@ docker compose up -d --no-deps --force-recreate embybot
 ### 文档
 
 - `docs/deploy-206.md`：布局表新增端口、账号、`.env` 说明；注意事项新增 `.env`、登录方式、mysql 启动耗时、旧 config 备份 `db_pwd` 失效。
-- `docs/known-issues.md`：删除「compose 健康检查命令里有明文数据库 root 密码」（已修复）；新增「susu 的 host 仍为 '%'」；新增 config 权限条目，现已改为「docker-compose.yml 备份所有用户可读」（config 部分已修复，见下）。
+- `docs/known-issues.md`：删除「compose 健康检查命令里有明文数据库 root 密码」（已修复）；新增「susu 的 host 仍为 '%'」；新增「部署目录的配置文件和备份曾经所有用户可读（已修复）」，处理过程见下。
 
-### 追加：config.json 权限收紧（同日，加固之后）
+### 追加：配置文件权限收紧为 600（同日，加固之后）
 
 - **涉及**：media206 `/home/embyboss/config.json`、`config.json.bak-20261210`、`config.json.bak-codex-20260802-205930`、`config.json.bak-pay-20261210-200703`。
 - 为什么：这些文件含 `bot_token`、数据库密码和支付 key 字段，原来是 755，宿主上所有用户都能读。
 - 前提核对：`embybot2` 的 `Config.User` 为空，容器内 `id` 和 PID 1（`python3 main.py`）都是 uid 0；`docker info` 的安全选项里没有 userns；`config.json` 以可写 bind mount 挂到 `/app/config.json`。容器内 root 就是宿主 root，所以 600 不影响读写。
 - 变更：以上文件 `chmod 600`。Bot 未重启。`docker exec embybot2` 用 Python 读取 `/app/config.json` 成功（55 个键），`os.access(W_OK)` 为 True。改前权限记录在 `/home/embyboss-backup-20261210/mysql-harden/perms-before-chmod.txt`，回滚为 `chmod 755 <文件>`。
 - 重启后权限不会回退：`save_config()` 用 `open("config.json", "w")` 原地覆盖写（`bot/schemas/schemas.py:288`），不改变已有文件的权限和 inode（依据代码，未实测重启）。
-- 未改：`docker-compose.yml.bak*` 仍是 755，内含已失效的旧数据库密码，已登记到 known-issues。
+- 随后（安全复核后补充）把 `docker-compose.yml`、`docker-compose.yml.bak.20260505_130810`、`docker-compose.yml.bak-20261210`、`docker-compose.yml.bak-pay-20261210-200703` 也从 755 改为 600。旧 `.bak` 文件里有加固前的明文密码，这些密码已经失效。compose 文件只由宿主 root 读取，改后 `docker compose config` 正常，两个容器仍在运行，未重启。至此部署目录下 8 个配置文件和备份连同 `.env` 全部是 600，改前权限追加到了同一个 `perms-before-chmod.txt`。
+- 范围之外：宿主机上另有一个 mysqld 监听 3306，不属于本项目，本次没有动它。
 
 ## 2026-12-10（生产部署：media206 的 Bot 切换到本 fork master 926110f）
 
