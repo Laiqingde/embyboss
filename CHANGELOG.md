@@ -2,6 +2,46 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-09（P2：易支付网关客户端）
+
+> 「付费购买注册和续期」8 阶段计划的第 2 阶段：只做支付网关客户端（签名/验签、下单、查单、二维码），不含回调路由、订单服务、对账调度、面板（P3–P7）。状态：已提交至分支 `feat/pay-p2-gateway`，等待 PR 合并，尚未部署；本阶段代码尚无调用方，合并后运行时行为不变。
+
+### 新增
+
+- **涉及文件**：`bot/payments/base.py`
+- 支付层最小抽象：`PaymentGateway`（`Protocol`，方法 `create_order`、`query_order`）、结构化结果 `CreateResult`（`trade_no`、`kind ∈ {payurl, qrcode, urlscheme}`、`value`）和 `QueryResult`（`paid`、`status`、`money` 等），异常 `PaymentError` / `PaymentConfigError` / `PaymentGatewayError`。为什么：后续订单服务和面板只依赖这个接口，换支付平台时只需新增一个实现。
+- **涉及文件**：`bot/payments/epay_gateway.py`
+- `sign(params, key)` / `verify(params, key)`：去掉 `sign`、`sign_type` 和空值（`None`、`""`；`"0"` 不算空），按参数名 ASCII 升序拼 `a=b&c=d`（不做 URL 编码），末尾拼 key 做 MD5 小写。`verify` 用 `hmac.compare_digest` 比较，避免计时侧信道；`sign` 缺失或非 ASCII 时返回 `False` 而不是抛异常。
+- `EpayGateway`（`from_config(pay)` 从 `Pay` 配置构造，`gateway_url`/`pid`/`key` 任一缺失抛 `PaymentConfigError`）：`create_order` POST `mapi.php`，`code != 1`、HTTP 非 200、非 JSON、缺 `trade_no` 或三种支付链接都缺失时抛 `PaymentGatewayError`；`query_order` GET `api.php?act=order`，校验返回的 `out_trade_no` 与请求一致。HTTP 用 aiohttp，默认总超时 10 秒。部分易支付站点用 `text/html` 头返回 JSON，所以按文本 `json.loads` 解析而不是 `resp.json()`。
+- 「已支付」判定拆成两个函数：`is_query_paid`（查单 `status == 1`，兼容整数和字符串 `"1"`）和 `is_notify_success`（回调 `trade_status == "TRADE_SUCCESS"`）。为什么分开：两个接口的成功字段不同，查单没有 `trade_status`、回调没有 `status`，混用会把「字段不存在」静默判成未付或已付；测试 `test_notify_and_query_checks_not_interchangeable` 锁定这一点。
+- 金额统一由 `format_money` 处理：`Decimal` quantize 到 2 位（`ROUND_HALF_UP`）转字符串（如 `"30.00"`），拒绝 `float`/`bool`/非正数，与 P1 的 `calc_amount` 一致。
+- 密钥防泄露：查单的 key 按协议放在 GET 参数里，而 aiohttp 的异常文本会带完整 URL。因此网络异常只记录异常类型名，抛出的 `PaymentGatewayError` 用 `from None` 切断异常链；日志里的 URL 只写路径（`/mapi.php`、`/api.php?act=order`）；网关返回的 `msg` 和非 JSON 正文片段写日志前把 key 替换成 `***`；`EpayGateway.__repr__` 不含 key；`gateway_url` 非 HTTPS 时打 warning。
+- **涉及文件**：`bot/payments/qr.py`
+- `render_qrcode_png(text) -> bytes`：用 P0 加入的 `qrcode` 库把网关返回的 `qrcode` 文本（如 `weixin://...`）或 `payurl` 渲染为 PNG，供 P4 面板发图。
+- **涉及文件**：`tests/test_epay_gateway.py`
+- 新增 61 个用例：手算签名样例（见下）、空值与 `sign`/`sign_type` 排除、参数顺序无关、篡改金额/错 key/缺签名验签失败；下单三种返回、`code != 1`、超时、非 JSON、HTTP 500、参数校验；查单 `status=1/"1"` 已付、`0`/`"0"`/缺失未付、订单号不一致；两套判定互不通用；`caplog` 断言所有日志、异常文本和 `repr` 中都不出现 key（包括模拟 aiohttp 把带 key 的 URL 写进异常文本）；二维码 PNG 魔数。
+
+### 配置
+
+- **涉及文件**：`.gitignore`
+- 新增忽略根目录 `/config.json`。P1 起支付 key 会明文写进 `config.json`，避免误提交。已确认 `git ls-files config.json` 为空（此前未被跟踪）；`config_example.json` 不受影响（`git check-ignore` 验证）。
+- **涉及文件**：`requirements-dev.txt`
+- 改为先 `-r requirements.txt` 再加 `pytest~=8.3`、`aioresponses~=0.7.9`（新增，用于 mock aiohttp）。为什么：P1 评审指出只装开发依赖会缺运行时依赖。`requirements.txt` 是 UTF-16 LE 带 BOM，已验证 pip（`parse_requirements`）和 `uv pip install --dry-run -r` 都能通过 `-r` 正确解析出全部 26 个依赖。
+
+### 调查结论
+
+- 大力支付文档页 `https://dalipay.gxftqd.com/doc/doc_old.html` 在 2026-12-09 访问只返回 `Document file not found`，无法摘取官方签名样例；签名测试样例为按规则手算，期望值用 `printf '%s' '<拼接串>' '<key>' | md5sum` 独立计算：
+  - 下单样例拼接串 `clientip=1.2.3.4&money=30.00&name=Emby VIP&notify_url=https://pay.example.com/notify&out_trade_no=20261209120000ab12cd34ef56ab78cd&pid=1001&type=alipay`，key `TESTKEY0123456789`（测试用假值）→ `0ae3f3a233d6fa5b918bc3e9fbc5673c`。
+  - 简单样例 `a=1&b=2&c=3` + `abc` → `781dc5c978527c835e66899e8002341e`。
+  - 协议字段与取值按任务说明实现，未与真实网关核对，已登记到 `docs/known-issues.md`。
+- 在 Windows 上 `-r requirements.txt` 会因 `uvloop` 安装失败（与编码无关，已登记 known-issues）。
+
+### 验证
+
+- 环境：`uv venv --python 3.10 .venv`，安装去掉 `uvloop` 的 `requirements.txt` 副本 + `pytest`、`aioresponses`；aiohttp 3.11.11、aioresponses 0.7.9、qrcode 7.4.2、pytest 8.4.2。
+- `.venv/Scripts/python -m pytest -q`：134 passed（P1 的 73 个 + P2 的 61 个）。
+- 回滚方式：revert 本次提交；本阶段无数据库或线上配置变更。
+
 ## 2026-12-09（P1：付费配置与订单数据层）
 
 > 「付费购买注册和续期」8 阶段计划的第 1 阶段：只做配置和数据层，不含支付网关、回调、面板（P2–P7）。状态：已提交至分支 `feat/pay-p1-data`，等待 PR 合并，尚未部署。合并后首次启动会自动执行迁移 `20261209_03` 建表。
