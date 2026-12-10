@@ -1,6 +1,7 @@
 import json
 import os
-from pydantic import BaseModel, Field
+from decimal import Decimal
+from pydantic import BaseModel, Field, SecretStr, field_serializer, field_validator, model_validator
 from typing import Dict, List, Optional, Union
 
 # 嵌套式的数据设计，规范数据 config.json
@@ -138,6 +139,66 @@ class RedEnvelope(BaseModel):
     status: bool = True  # 是否开启红包
     allow_private: bool = True # 是否允许专属红包
 
+class Pay(BaseModel):
+    """付费注册/续期（易支付 V1 协议）配置。注册与续期共用 unit_price（元/天）。"""
+    status: bool = False  # 总开关，默认关闭
+    gateway_url: Optional[str] = None  # 易支付站点根地址，如 https://xxx/ ，下单拼 mapi.php，查单拼 api.php
+    pid: Optional[str] = None  # 商户 ID
+    key: Optional[SecretStr] = None  # 商户密钥；SecretStr 保证 repr/str/日志里显示为 **********
+    notify_domain: Optional[str] = None  # 公网 HTTPS 回调域名，用于拼 notify_url
+    unit_price: Decimal = Decimal("1.00")  # 元/天
+    min_days: int = 30
+    max_days: int = 3650
+    order_expire_minutes: int = 15
+
+    @field_validator("key", mode="before")
+    @classmethod
+    def _empty_key_to_none(cls, v):
+        # config.json 里留空的 "" 视为未配置
+        if isinstance(v, str) and v == "":
+            return None
+        return v
+
+    @field_validator("unit_price", mode="before")
+    @classmethod
+    def _price_from_float(cls, v):
+        # json 里若写成数字 0.33，json.load 得到 float；用 str 中转避免二进制浮点误差
+        if isinstance(v, float):
+            return Decimal(str(v))
+        return v
+
+    @field_validator("unit_price")
+    @classmethod
+    def _check_price(cls, v: Decimal):
+        if not v.is_finite() or v <= 0:
+            raise ValueError("unit_price 必须大于 0")
+        if v >= Decimal("100000000"):  # 订单表 unit_price 为 Numeric(10,2)
+            raise ValueError("unit_price 过大")
+        if v != v.quantize(Decimal("0.01")):
+            raise ValueError("unit_price 最多保留 2 位小数")
+        return v.quantize(Decimal("0.01"))
+
+    @model_validator(mode="after")
+    def _check_days(self):
+        if self.min_days < 1:
+            raise ValueError("min_days 必须 >= 1")
+        if self.max_days < self.min_days:
+            raise ValueError("max_days 必须 >= min_days")
+        if self.order_expire_minutes < 1:
+            raise ValueError("order_expire_minutes 必须 >= 1")
+        return self
+
+    # 写回 config.json（model_dump(mode="json")）时：key 还原为明文，否则会被写成 ********** 导致密钥丢失；
+    # unit_price 写成字符串 "1.00"，避免变成 float 丢精度。
+    @field_serializer("key", when_used="json")
+    def _dump_key(self, v: Optional[SecretStr]):
+        return v.get_secret_value() if v is not None else None
+
+    @field_serializer("unit_price", when_used="json")
+    def _dump_price(self, v: Decimal):
+        return str(v)
+
+
 class Config(BaseModel):
     bot_name: str
     bot_token: str
@@ -210,6 +271,7 @@ class Config(BaseModel):
     auto_update: AutoUpdate = Field(default_factory=AutoUpdate)
     red_envelope: RedEnvelope = Field(default_factory=RedEnvelope)
     api: API = Field(default_factory=API)
+    pay: Pay = Field(default_factory=Pay)
 
     def __init__(self, **data):
         super().__init__(**data)
@@ -224,7 +286,8 @@ class Config(BaseModel):
 
     def save_config(self):
         with open("config.json", "w", encoding="utf-8") as f:
-            json.dump(self.model_dump(), f, indent=4, ensure_ascii=False)
+            # mode="json"：Decimal/SecretStr 等非 JSON 原生类型交给各字段的序列化器处理
+            json.dump(self.model_dump(mode="json"), f, indent=4, ensure_ascii=False)
 
 
 class Yulv(BaseModel):

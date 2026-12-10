@@ -126,5 +126,16 @@
     "allow_origins": [
       "*"
     ]
+  },
+  "pay": {
+    "status": false,
+    "gateway_url": "",
+    "pid": "",
+    "key": "",
+    "notify_domain": "",
+    "unit_price": "1.00",
+    "min_days": 30,
+    "max_days": 3650,
+    "order_expire_minutes": 15
   }
 }
