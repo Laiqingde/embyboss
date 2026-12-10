@@ -207,11 +207,18 @@
 - 触发条件：`requirements.txt` 中的 `uvloop~=0.17.0` 不支持 Windows；`requirements-dev.txt` 现在 `-r requirements.txt`，在 Windows 上同样会失败。
 - 处理建议：Windows 上先用去掉 `uvloop` 的副本安装运行时依赖，再装 `pytest`、`aioresponses`；或给 `uvloop` 加环境标记 `; sys_platform != "win32"`（需先确认 requirements.txt 的 UTF-16 编码改动不影响 Docker 构建）。
 
-## media206：compose 健康检查命令里有明文数据库 root 密码
+## media206：部署目录的配置文件和备份曾经所有用户可读（已修复）
 
-- 影响范围：media206 `/home/embyboss/docker-compose.yml` 中 `mysql` 服务的 `healthcheck.test`（2026-12-10 部署时发现，本次未修改）。
-- 触发条件：`mysqladmin ping` 用 `-p<密码>` 写在命令里；能读 compose 文件、执行 `docker inspect mysql57_sakura` 或看进程列表的人都能看到密码，备份目录里的 compose 副本也含有。
-- 处理建议：改成 `mysqladmin ping -h 127.0.0.1 -uroot -p"$$MYSQL_ROOT_PASSWORD" --silent`（读容器环境变量），但修改健康检查需要重建 `mysql57_sakura`（短暂停库），应单独安排窗口；改完后考虑更换该密码。
+- 影响范围：media206 `/home/embyboss/` 下的 `config.json`、`config.json.bak*`、`docker-compose.yml`、`docker-compose.yml.bak*`，原来都是 755（2026-12-10 MySQL 加固时发现）。`config.json` 含 `bot_token`、数据库密码和支付 key 字段；旧 `.bak` 文件含加固前的数据库明文密码（这些旧密码已经失效：root、susu 都已更换，`root@'%'` 已删除）。
+- 现状：2026-12-10 已把上述 8 个文件全部改为 600，**已修复**。改 `config.json` 前先确认 `embybot2` 内进程以 root（uid 0）运行、Docker 未启用 userns-remap、`config.json` 以可写 bind mount 挂到 `/app/config.json`；改完不重启 Bot，用 `docker exec` 确认容器内仍能读写。`docker-compose.yml` 只由宿主 root 执行的 `docker compose` 读取，改后 `docker compose config` 正常，两个容器的运行状态不受影响。目录里的 `.env` 本来就是 600。
+- 回滚：改前权限记录在 `/home/embyboss-backup-20261210/mysql-harden/perms-before-chmod.txt`，执行 `chmod 755 <文件>` 即可恢复。
+- 处理建议：以后在该目录新建备份文件时用 `cp -p` 或在 `umask 077` 下创建，避免权限再次放宽。
+
+## media206：Bot 账号 susu 的 host 仍为 '%'
+
+- 影响范围：`mysql57_sakura` 的 `susu@'%'`。
+- 现状：2026-12-10 加固时协调方 embyboss 决定不收窄到容器网段：13398 已只绑 127.0.0.1，外部无法直连；收窄到 compose 网络当前网段的话，一旦 compose 网络重建换了网段，Bot 会登录失败。
+- 处理建议：如需收窄，先在 compose 里给 `embyboss_default` 固定子网（需要重建网络，即停两个服务），再 `RENAME USER`。
 
 ## media206：重建 Bot 容器后 session 丢失，群 peer 需等首条更新恢复
 

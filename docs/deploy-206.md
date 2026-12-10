@@ -1,6 +1,6 @@
 # 生产部署记录：media206
 
-本文记录 Bot 在生产服务器 `media206`（ssh 主机别名，root）上的部署方式、备份和回滚方法。服务器上的密码、bot token 等只在服务器的 `config.json` / `docker-compose.yml` 里，本文只写字段名。
+本文记录 Bot 在生产服务器 `media206`（ssh 主机别名，root）上的部署方式、备份和回滚方法。服务器上的密码、bot token 等只在服务器的 `config.json`、`/home/embyboss/.env` 里，本文只写字段名。
 
 ## 服务器上的布局
 
@@ -11,12 +11,19 @@
 | Bot 配置 | `/home/embyboss/config.json`，挂载到容器 `/app/config.json` |
 | Bot 日志 | `/home/embyboss/log`，挂载到容器 `/app/log` |
 | 数据库 | `mysql:5.7`，库 `embyboss2`，数据目录 `/home/docker/bot/Sakura_embyboss/db` |
+| 数据库端口（2026-12-10 加固后） | 宿主 `127.0.0.1:13398` → 容器 3306，只能本机或 SSH 隧道访问；Bot 走 compose 网络 `embyboss_default` 连 `mysql:3306`，不经过 13398 |
+| 数据库账号（2026-12-10 加固后） | `root@localhost`（只能在容器内经 socket 登录）、`susu@'%'`（Bot 用，权限仅 `embyboss2.*`）；`root@'%'` 已删除。root 与 susu 密码不同 |
+| 数据库密码 | `/home/embyboss/.env`（600）里的 `MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD`，compose 用 `${...}` 引用；`config.json` 的 `db_pwd` 与 `MYSQL_PASSWORD` 相同 |
 | Bot 镜像（2026-12-10 起） | `laiqingde/embyboss:926110f`（镜像 ID `sha256:36d36d8e9370abc694720026c5a69003c6bb58bd668af86196573c5d53a07625`） |
 | 之前的镜像 | `jingwei520/sakura_embyboss:latest`（上游 f4c2165，另打 tag `jingwei520/sakura_embyboss:backup-20261210`） |
 
 注意事项：
 
 - 同一台机器上还有很多别的容器（Emby 实例、网关、注册站、监控等），操作只针对 `embybot` 服务，不要 `docker compose down`，不要动 `mysql` 服务。
+- 在部署目录执行 `docker compose` 会自动读取 `.env`；不要删除或移走它，否则 `mysql` 服务的密码变量为空（只影响重建后的健康检查和 env，不改已有账号密码）。
+- 进 MySQL 用 `docker exec -i mysql57_sakura sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot'`（容器内 socket 登录 root@localhost）。由于 `skip_name_resolve=ON`，容器内 `-h 127.0.0.1` 不匹配 `root@localhost`，会被拒绝。
+- `mysql57_sakura` 重建后约 2.5 分钟才 healthy（2026-12-10 实测：entrypoint 启动到切换用户约 60 秒，再到 `ready for connections` 约 90 秒），Bot 有 `depends_on: service_healthy`，期间不要误判为失败。
+- 2026-12-10 MySQL 加固之后，早于加固的 `config.json` 备份（`config.json.bak-20261210`、`config.json.bak-pay-20261210-200703`、`/home/embyboss-backup-20261210/embyboss/config.json` 等）里的 `db_pwd` 已失效。用它们回滚 Bot 时，必须先把 `db_pwd` 改成 `.env` 里 `MYSQL_PASSWORD` 的值，否则 Bot 连不上库。
 - 新代码启动时会执行 `bot/__init__.py` 的 `save_config()`，按配置模型回写 `config.json`（补齐新字段的默认值、统一为 4 空格缩进）。所以 `config.json` 被改写属于正常现象；手工改配置前先备份。
 - Bot 启动时（导入 `bot.sql_helper`）自动执行 Alembic 迁移到最新版本。
 - pyrogram 的 session 文件（`/app/<bot_name>.session*`）不在挂载目录里，重建容器后会丢失，Bot 用 bot token 自动重新登录并新建 session。新 session 里没有群的 access_hash，启动日志会出现一次 `peer 预热失败 (gid=...)` 警告，群里有第一条更新后自动恢复。
