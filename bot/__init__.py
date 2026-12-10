@@ -121,7 +121,9 @@ admin_p = user_p + [
     BotCommand("only_rm_emby", "删除指定的Emby账号 [管理]"),
     BotCommand("only_rm_record", "删除指定的tgid数据库记录 [管理]"),
     BotCommand("restart", "重启bot [管理]"),
-    BotCommand("update_bot", "更新bot [管理]"),
+    BotCommand("update_bot", "更新bot（需先开启自动更新，加 force 强制覆盖） [管理]"),
+    BotCommand("pay_order", "按订单号查看付费订单 [管理]"),
+    BotCommand("pay_orders", "需人工处理的付费订单 [管理]"),
 ]
 
 owner_p = admin_p + [

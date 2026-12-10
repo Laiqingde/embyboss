@@ -331,3 +331,47 @@ def mark_order_fulfilled(out_trade_no: str, fulfilled_at: Optional[datetime] = N
 def mark_order_expired(out_trade_no: str, expired_at: Optional[datetime] = None, session=None) -> bool:
     return _run_transition(session, out_trade_no, STATUS_PENDING, STATUS_EXPIRED,
                            expired_at=expired_at or datetime.now())
+
+
+# ---------- P7 管理员查单 ----------
+
+# 创建时间早于 created_before 仍是 pending 的订单（最早的在前）。正常情况下对账会在查单确认未付后把超时 pending 置为
+# expired，所以超时很久仍停在 pending 的，基本就是「查单显示已付但金额或 pid 不符」或「查单一直失败」的订单，需人工核查。
+def get_stuck_pending_orders(created_before: datetime, limit: int = 50) -> List[PayOrder]:
+    with Session() as session:
+        return (session.query(PayOrder)
+                .filter(PayOrder.status == STATUS_PENDING, PayOrder.created_at < created_before)
+                .order_by(PayOrder.created_at)
+                .limit(limit)
+                .all())
+
+
+# 补偿重试次数已达 max_attempts、仍是 paid 的订单（最早付款的在前）。补偿任务不会再自动处理它们。
+def get_gave_up_paid_orders(max_attempts: int, limit: int = 50) -> List[PayOrder]:
+    with Session() as session:
+        return (session.query(PayOrder)
+                .filter(PayOrder.status == STATUS_PAID, PayOrder.fulfill_attempts >= max_attempts)
+                .order_by(PayOrder.paid_at)
+                .limit(limit)
+                .all())
+
+
+# 管理员「重试开通」：仅当订单仍是 paid 且重试次数 >= min_attempts 时把 fulfill_attempts 清零、last_fulfill_at 置空。
+# 条件 UPDATE，与补偿任务并发时只有满足条件的一方生效。返回是否命中。
+def reset_fulfill_attempts(out_trade_no: str, min_attempts: int) -> bool:
+    with Session() as session:
+        try:
+            result = session.execute(
+                update(PayOrder)
+                .where(PayOrder.out_trade_no == out_trade_no, PayOrder.status == STATUS_PAID,
+                       PayOrder.fulfill_attempts >= min_attempts)
+                .values(fulfill_attempts=0, last_fulfill_at=None))
+            if result.rowcount != 1:
+                session.rollback()
+                return False
+            session.commit()
+            return True
+        except Exception as e:
+            session.rollback()
+            LOGGER.error(f"重置开通重试次数失败 out_trade_no={out_trade_no}: {type(e).__name__}")
+            return False
