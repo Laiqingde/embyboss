@@ -9,6 +9,8 @@ import logging
 from datetime import datetime
 from decimal import Decimal
 
+from pyrogram.errors import BadRequest, ButtonUrlInvalid
+
 from bot.payments import renew_flow, service
 from bot.payments.epay_gateway import CreateResult
 from bot.payments.qr import render_qrcode_png
@@ -45,14 +47,17 @@ class _Call:
 
 
 class _Bot:
-    def __init__(self, fail_times=0):
+    def __init__(self, fail_times=0, error=ButtonUrlInvalid):
         self.fail_times = fail_times
+        self.error = error
+        self.calls = 0
         self.photos = []
 
     async def send_photo(self, chat_id, photo, caption, reply_markup):
+        self.calls += 1
         if self.fail_times:
             self.fail_times -= 1
-            raise RuntimeError("BUTTON_URL_INVALID")
+            raise self.error()
         self.photos.append((chat_id, photo.getvalue(), caption, reply_markup))
 
 
@@ -70,7 +75,7 @@ def _send_payment_fn(fake_bot, edits, deletes, edit_result=True, render=render_q
         deletes.append(call)
 
     ns = {"renew_flow": renew_flow, "render_qrcode_png": render, "BytesIO": BytesIO, "bot": fake_bot,
-          "ikb": lambda rows: rows, "editMessage": edit_message, "deleteMessage": delete_message,
+          "ikb": lambda rows: rows, "BadRequest": BadRequest, "editMessage": edit_message, "deleteMessage": delete_message,
           "LOGGER": logging.getLogger("bot-test")}
     exec(compile(ast.Module(body=[fn], type_ignores=[]), "member_panel.py", "exec"), ns)
     return ns["_send_payment"]
@@ -79,8 +84,8 @@ def _send_payment_fn(fake_bot, edits, deletes, edit_result=True, render=render_q
 CANCEL_ROW = [("❌ 取消订单", "paycancel-20261210000000abcdef")]
 
 
-def _run(send, pm):
-    asyncio.run(send(_Call(), pm, "付费续期", "20261210000000abcdef"))
+def _run(send, pm, tag="付费续期"):
+    asyncio.run(send(_Call(), pm, tag, "20261210000000abcdef"))
 
 
 def test_send_payurl_sends_qr_photo_with_link_and_cancel_buttons():
@@ -99,10 +104,10 @@ def test_send_payurl_button_rejected_resends_photo_with_link_in_caption():
     _run(_send_payment_fn(fake, edits, deletes), pm)
     assert len(fake.photos) == 1 and not edits
     _, _, caption, markup = fake.photos[0]
-    assert PAYURL in caption and markup == [CANCEL_ROW]
+    assert f"`{PAYURL}`" in caption and markup == [CANCEL_ROW]
 
 
-def test_send_payurl_photo_fails_falls_back_to_link_message():
+def test_send_payurl_photo_rejected_twice_falls_back_to_link_message():
     fake, edits, deletes = _Bot(fail_times=2), [], []
     pm = renew_flow.payment_message(_started())
     _run(_send_payment_fn(fake, edits, deletes), pm)
@@ -130,3 +135,22 @@ def test_send_qrcode_kind_unchanged():
     fake, edits, deletes = _Bot(fail_times=1), [], []
     _run(_send_payment_fn(fake, edits, deletes), pm)
     assert not fake.photos and "weixin://wxpay/x" in edits[0][0] and edits[0][1] == [CANCEL_ROW]
+
+
+def test_send_payurl_timeout_does_not_resend_photo():
+    # 超时等非 BadRequest 异常：图片可能已送达，不能再发第二张二维码，直接退回文字链接消息
+    fake, edits, deletes = _Bot(fail_times=1, error=TimeoutError), [], []
+    pm = renew_flow.payment_message(_started())
+    _run(_send_payment_fn(fake, edits, deletes), pm)
+    assert fake.calls == 1 and not fake.photos and not deletes
+    assert edits == [(pm.text, [[("🔗 前往支付", PAYURL, "url")], CANCEL_ROW])]
+
+
+def test_send_payurl_register_flow():
+    fake, edits, deletes = _Bot(), [], []
+    pm = renew_flow.payment_message(_started(), kind="register")
+    _run(_send_payment_fn(fake, edits, deletes), pm, tag="付费注册")
+    assert len(fake.photos) == 1 and not edits and len(deletes) == 1
+    _, png, caption, markup = fake.photos[0]
+    assert png.startswith(b"\x89PNG") and "购买天数：30" in caption and "用户名 密码 安全码" in caption
+    assert markup == [[("🔗 前往支付", PAYURL, "url")], CANCEL_ROW]
