@@ -31,7 +31,8 @@ from bot.sql_helper.sql_emby2 import sql_get_emby2, sql_delete_emby2
 from io import BytesIO
 from pyromod.helpers import ikb
 from bot.payments import entitlements as pay_entitlements, register_flow, renew_flow, service as pay_service
-from bot.func_helper.pay_register_input import awaiting_register_input, handle_register_input
+from bot.func_helper.pay_register_input import awaiting_register_input, handle_register_input, \
+    handle_register_confirm, handle_register_redo
 from bot.payments.base import PaymentConfigError, PaymentError, PaymentGatewayError
 from bot.payments.pricing import validate_days
 from bot.payments.qr import render_qrcode_png
@@ -676,24 +677,46 @@ async def pay_renew_go(_, call):
     except PaymentError:
         return await editMessage(call, '⚠️ 创建订单失败，请稍后再试。', buttons=back_members_ikb)
 
-    await _send_payment(call, renew_flow.payment_message(started), '付费续期')
+    await _send_payment(call, renew_flow.payment_message(started), '付费续期', started.out_trade_no)
 
 
-# 发送支付消息：payurl 发链接按钮；qrcode/urlscheme 发二维码图片。续期和注册共用。
-async def _send_payment(call, pm, tag):
+# 发送支付消息：payurl 发链接按钮；qrcode/urlscheme 发二维码图片。续期和注册共用。都带「❌ 取消订单」（P7）。
+async def _send_payment(call, pm, tag, out_trade_no):
+    cancel_row = [('❌ 取消订单', renew_flow.cancel_callback(out_trade_no))]
     if pm.url:
-        ok = await editMessage(call, pm.text, buttons=ikb([[('🔗 前往支付', pm.url, 'url')]]))
+        ok = await editMessage(call, pm.text, buttons=ikb([[('🔗 前往支付', pm.url, 'url')], cancel_row]))
         if ok is False:  # 链接按钮被 Telegram 拒绝（BUTTON_URL_INVALID）时改为直接给出链接
-            await editMessage(call, f'{pm.text}\n\n支付链接：{pm.url}')
+            await editMessage(call, f'{pm.text}\n\n支付链接：{pm.url}', buttons=ikb([cancel_row]))
         return
     try:
         photo = BytesIO(render_qrcode_png(pm.qr_content))
         photo.name = 'pay.png'
-        await bot.send_photo(call.from_user.id, photo=photo, caption=pm.text)
+        await bot.send_photo(call.from_user.id, photo=photo, caption=pm.text, reply_markup=ikb([cancel_row]))
         await deleteMessage(call)
     except Exception as e:
         LOGGER.error(f"【{tag}】发送支付二维码失败 tg={call.from_user.id}: {type(e).__name__}")
-        await editMessage(call, f'{pm.text}\n\n二维码发送失败，支付内容：`{pm.qr_content}`')
+        await editMessage(call, f'{pm.text}\n\n二维码发送失败，支付内容：`{pm.qr_content}`', buttons=ikb([cancel_row]))
+
+
+# ❌ 取消订单（P7）：只能取消自己的 pending 订单；取消前查一次单，已付款则不取消并走到账流程（逻辑在 service.cancel_order）。
+@bot.on_callback_query(filters.regex(f'^{renew_flow.CB_CANCEL_PREFIX}[0-9A-Za-z]+$'))
+async def pay_cancel_order(_, call):
+    no = renew_flow.parse_cancel_callback(call.data)
+    if no is None:
+        return await callAnswer(call, '⚠️ 无效的操作', True)
+    await callAnswer(call, '⏳ 正在确认支付状态…')
+    try:
+        result, order = await pay_service.cancel_order(call.from_user.id, no)
+    except PaymentConfigError:
+        result, order = pay_service.CANCEL_UNKNOWN, None
+    text = pay_service.cancel_result_text(result, order)
+    if call.message.photo:  # 二维码消息：改说明文字并去掉按钮
+        try:
+            return await call.message.edit_caption(text)
+        except Exception as e:  # noqa: BLE001
+            LOGGER.warning(f"【取消订单】编辑二维码消息失败 tg={call.from_user.id}: {type(e).__name__}")
+            return await bot.send_message(call.from_user.id, text)
+    await editMessage(call, text, buttons=back_members_ikb)
 
 
 # 💳 购买注册（P6）：检查名额 → 输入天数 → 确认金额并选支付方式 → 下单发支付链接/二维码；
@@ -770,7 +793,7 @@ async def pay_register_go(_, call):
         return await editMessage(call, '⚠️ 支付网关暂时不可用，请稍后再试。', buttons=back_members_ikb)
     except PaymentError:
         return await editMessage(call, '⚠️ 创建订单失败，请稍后再试。', buttons=back_members_ikb)
-    await _send_payment(call, renew_flow.payment_message(started, kind='register'), '付费注册')
+    await _send_payment(call, renew_flow.payment_message(started, kind='register'), '付费注册', started.out_trade_no)
 
 
 @bot.on_callback_query(filters.regex(f'^{register_flow.CB_INPUT}$'))
@@ -785,7 +808,18 @@ async def pay_register_continue(_, call):
     await _prompt_register_input(call, order)
 
 
-# 待输入状态下用户发来的文本：先删除消息，再解析「用户名 密码 安全码」并提交注册队列（逻辑在 pay_register_input，便于单测）。
+# 开通信息确认（P7）：「✅ 确认开通」后才进注册队列；「✏️ 重新输入」作废本次输入。只作用于点击者自己的待确认输入。
+@bot.on_callback_query(filters.regex(f'^{register_flow.CB_CONFIRM_PREFIX}[0-9A-Za-z]+$'))
+async def pay_register_confirm(_, call):
+    await handle_register_confirm(call)
+
+
+@bot.on_callback_query(filters.regex(f'^{register_flow.CB_REDO}$'))
+async def pay_register_redo(_, call):
+    await handle_register_redo(call)
+
+
+# 待输入状态下用户发来的文本：先删除消息，再解析「用户名 密码 安全码」并回显用户名等待确认（逻辑在 pay_register_input，便于单测）。
 # group=-1 先于其他处理器执行；处理完停止传播，避免其他处理器再看到含密码的文本。
 @bot.on_message(filters.private & filters.text & filters.create(awaiting_register_input), group=-1)
 async def pay_register_input(_, msg):

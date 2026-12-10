@@ -9,6 +9,7 @@
 - 待输入状态（pending_inputs）只在内存里，用于「用户直接发文本」时知道对应哪笔订单。真正的状态在订单表：status=paid 且
   kind=register 就表示「已付款待开通」。进程重启丢失内存状态时，用户点「💳 购买注册」/「📝 继续开通」或收到补偿提醒都会重新设置。
 """
+import secrets
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -20,10 +21,13 @@ from bot.payments.pricing import calc_amount
 CB_START = "pay_register"          # 面板按钮
 CB_GO_PREFIX = "payreg_go-"        # 选择支付方式：payreg_go-{days}-{pay_type}
 CB_INPUT = "payreg_input"          # 「📝 继续开通」：重新进入开通信息输入
+CB_CONFIRM_PREFIX = "payreg_ok-"   # P7「✅ 确认开通」：payreg_ok-{token}
+CB_REDO = "payreg_redo"            # P7「✏️ 重新输入」
 # 注意：项目里不少回调用不带锚点的 filters.regex（如 'create'、'reset'、'members'），新回调数据不能包含这些子串。
 
 INPUT_TTL_SECONDS = 24 * 3600      # 待输入状态的有效期；过期后用户发的文本不再被当作开通信息拦截
 MAX_PENDING_INPUTS = 10000
+CONFIRM_TTL_SECONDS = 300          # P7：解析出的开通信息（含密码）在内存里等待确认的最长时间，超时丢弃
 
 
 # 用户面板/开始面板是否显示「购买注册」：付费开关打开且用户还没有 Emby 账户。
@@ -97,7 +101,8 @@ def input_prompt_text(order, reminder: bool = False) -> str:
             f"• 用户名不限制中/英文/emoji，🚫**特殊字符**\n"
             f"• 密码是登录 Emby 用的，不能包含空格\n"
             f"• 安全码为敏感操作时附加验证，请填入最熟悉的数字4~6位\n"
-            f"• 为保护密码，我收到后会立即删除你发的这条消息\n\n"
+            f"• 为保护密码，我收到后会立即删除你发的这条消息\n"
+            f"• 我会回显用户名请你确认，点「✅ 确认开通」后才会创建账户\n\n"
             f"暂不开通请发送 /cancel（订单保留，之后可在面板点「💳 购买注册」继续）")
 
 
@@ -155,3 +160,101 @@ class PendingInputs:
 
 
 pending_inputs = PendingInputs()
+
+
+# ---------- 开通信息确认（P7） ----------
+# 为什么要确认：待输入状态最长 24 小时，用户随手发的三段文字（比如聊天内容）会被直接当成「用户名 密码 安全码」建号。
+# 现在解析成功后只回显用户名（不回显密码和安全码），等用户点「✅ 确认开通」才进注册队列。
+# 解析结果（含密码）只放在下面的 pending_confirms 内存里，CONFIRM_TTL_SECONDS 后丢弃；不写库、不写日志。
+
+def confirm_input_text(order, parsed: RegisterInput, ttl_seconds: int = CONFIRM_TTL_SECONDS) -> str:
+    return (f"📝 **请确认开通信息**\n\n"
+            f"🧾 订单号：`{order.out_trade_no}`\n"
+            f"📅 账户有效期：{order.days} 天\n"
+            f"👤 用户名：**{parsed.username}**\n"
+            f"🔑 密码、安全码：已收到（为保护隐私不在这里显示）\n\n"
+            f"确认无误请点「✅ 确认开通」；有误请点「✏️ 重新输入」或直接重新发送。\n"
+            f"{ttl_seconds // 60} 分钟内未确认，本次输入作废，需要重新发送。")
+
+
+def confirm_expired_text() -> str:
+    return "⌛ 这次输入已超时或已失效，请直接重新发送「用户名 密码 安全码」。"
+
+
+def redo_text() -> str:
+    return "✏️ 已作废刚才的输入，请直接重新发送「用户名 密码 安全码」（空格分隔）。暂不开通请发送 /cancel。"
+
+
+def confirm_callback(token: str) -> str:
+    return f"{CB_CONFIRM_PREFIX}{token}"
+
+
+def parse_confirm_callback(data: str) -> Optional[str]:
+    if not isinstance(data, str) or not data.startswith(CB_CONFIRM_PREFIX):
+        return None
+    token = data[len(CB_CONFIRM_PREFIX):]
+    return token if token.isalnum() and len(token) <= 32 else None
+
+
+@dataclass(frozen=True)
+class PendingConfirm:
+    token: str
+    out_trade_no: str
+    parsed: RegisterInput = field(repr=False)
+    created: float
+
+
+class PendingConfirms:
+    """待确认的开通信息：tg -> PendingConfirm。只在进程内；每次读写都先清掉超时的条目，超时后密码不再留在内存里。
+
+    token 防止旧消息上的「确认」按钮确认了之后重新发送的另一份输入。
+    """
+
+    def __init__(self, ttl: float = CONFIRM_TTL_SECONDS, max_size: int = MAX_PENDING_INPUTS, clock=time.monotonic):
+        self._ttl = ttl
+        self._max = max_size
+        self._clock = clock
+        self._data: Dict[int, PendingConfirm] = {}
+
+    @property
+    def ttl(self) -> float:
+        return self._ttl
+
+    def purge(self) -> None:
+        now = self._clock()
+        for tg in [k for k, v in self._data.items() if now - v.created > self._ttl]:
+            self._data.pop(tg, None)
+
+    def put(self, tg: int, out_trade_no: str, parsed: RegisterInput) -> str:
+        self.purge()
+        token = secrets.token_hex(4)
+        self._data.pop(tg, None)
+        self._data[tg] = PendingConfirm(token=token, out_trade_no=out_trade_no, parsed=parsed, created=self._clock())
+        while len(self._data) > self._max:
+            self._data.pop(next(iter(self._data)))
+        return token
+
+    def has(self, tg: int) -> bool:
+        self.purge()
+        return tg in self._data
+
+    # 取出并删除；token 不符（旧按钮）或已超时返回 None（token 不符时不删除当前条目）。
+    def take(self, tg: int, token: str) -> Optional[PendingConfirm]:
+        self.purge()
+        item = self._data.get(tg)
+        if item is None or item.token != token:
+            return None
+        return self._data.pop(tg)
+
+    def discard(self, tg: int) -> None:
+        self._data.pop(tg, None)
+        self.purge()
+
+    def clear(self) -> None:
+        self._data.clear()
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+pending_confirms = PendingConfirms()

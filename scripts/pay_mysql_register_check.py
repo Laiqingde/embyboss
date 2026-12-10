@@ -146,7 +146,7 @@ def run_threads(targets):
 def complete(no, tg, eid, barrier):
     def fn():
         barrier.wait(5)
-        return entitlements.complete_paid_register(no, tg, eid, f"name-{eid}", "pw", "1234",
+        return entitlements.complete_paid_register(no, tg, eid, f"name-{eid}", "1234",
                                                    datetime.now() + timedelta(days=60))
     return fn
 

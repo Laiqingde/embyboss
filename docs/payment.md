@@ -1,0 +1,195 @@
+# 付费购买注册和续期
+
+用户在 Bot 面板里按天付费购买 Emby 账户（注册）或延长到期时间（续期），对接易支付 V1 协议（`mapi.php` 下单、`api.php?act=order` 查单、异步回调）。功能默认关闭（`pay.status = false`），关闭时面板不显示购买按钮、对账任务每轮直接返回，原有开放注册、注册码、续期码不受影响。
+
+本文以代码为准（`bot/payments/`、`bot/web/api/pay.py`、`bot/modules/panel/pay_admin_panel.py`）。已知限制见 [docs/known-issues.md](known-issues.md)。
+
+## 1. 配置项（config.json 的 `pay` 段）
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `status` | `false` | 付费总开关。可在 `/config` →「💳 支付设置」里切换，打开前会检查下面的接入配置是否齐全。 |
+| `gateway_url` | 空 | 易支付站点根地址，如 `https://pay.example.com/`；下单拼 `mapi.php`，查单拼 `api.php`。**必须是 HTTPS**：查单时商户密钥放在 GET 参数里，非 HTTPS 会明文传输（面板拒绝在非 HTTPS 时打开开关）。 |
+| `pid` | 空 | 商户 ID。 |
+| `key` | 空 | 商户密钥。日志、面板、异常信息里都不会出现；写回 config.json 时保持明文（不会被写成 `**********`）。只能直接编辑 config.json 修改。 |
+| `notify_domain` | 空 | 公网 HTTPS 回调域名，只填域名，如 `pay.example.com`（带 `https://` 也会被去掉）。回调地址固定为 `https://<notify_domain>/pay/notify`。 |
+| `unit_price` | `"1.00"` | 单价（元/天），注册和续期共用。必须大于 0，**最多 2 位小数**；建议写成字符串，如 `"0.50"`。 |
+| `min_days` | `30` | 单笔最少天数，必须 `>= 1`。 |
+| `max_days` | `3650` | 单笔最多天数，必须 `>= min_days`。 |
+| `order_expire_minutes` | `15` | 订单有效期（分钟）。超时未付的订单由对账任务查单确认未付后关闭。面板里可改为 1–1440。 |
+
+以上任何一项不合法时，Bot 启动加载 config.json 就会报错退出。`status`、`unit_price`、`min_days`、`max_days`、`order_expire_minutes` 可以在面板里修改并立即生效（写回 config.json，不用重启）；`gateway_url`、`pid`、`key`、`notify_domain` 只能改 config.json 后重启。
+
+金额 = 天数 × 单价，四舍五入保留 2 位小数。
+
+## 2. 前置条件
+
+### 2.1 打开内置 Web 服务
+
+支付回调 `/pay/notify` 由 Bot 内置的 FastAPI 服务接收，必须打开：
+
+```json
+"api": {
+  "status": true,
+  "http_url": "127.0.0.1",
+  "http_port": 8838
+}
+```
+
+- 反向代理和 Bot 在同一台机器时，建议把 `http_url` 设为 `127.0.0.1`，8838 端口不对外监听；否则用防火墙只允许反向代理所在主机访问 8838。
+- `api.status` 关闭时面板会拒绝打开付费开关。
+
+### 2.2 公网 HTTPS 域名，只暴露 `/pay/notify`
+
+网关回调需要一个公网可访问的 HTTPS 域名（即 `notify_domain`）。反向代理**只把 `/pay/notify` 转发给 Bot**，内置 API 的其他路径（`/emby/*`、`/user/*`、`/auth/*` 等）不要对公网开放。回调路由不校验 Bot token，安全依赖验签、pid、金额校验。
+
+Caddy 示例（自动申请证书）：
+
+```caddyfile
+pay.example.com {
+    handle /pay/notify {
+        reverse_proxy 127.0.0.1:8838
+    }
+    handle {
+        respond 404
+    }
+}
+```
+
+Nginx 示例：
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name pay.example.com;
+    ssl_certificate     /etc/ssl/pay.example.com/fullchain.pem;
+    ssl_certificate_key /etc/ssl/pay.example.com/privkey.pem;
+
+    # 只转发支付回调；proxy_pass 不带 URI，原样保留查询串（回调参数在查询串里）
+    location = /pay/notify {
+        proxy_pass http://127.0.0.1:8838;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location / {
+        return 404;
+    }
+}
+```
+
+验证：从公网执行 `curl -i https://pay.example.com/pay/notify`，付费开关关闭时应返回 `403` 和正文 `fail`，打开后返回 `400` 和 `fail`（没有签名的请求）；`curl -i https://pay.example.com/emby/` 之类的其他路径应返回 404。
+
+### 2.3 统一进程时区
+
+订单时间、到期时间、超时判断都用 Python 进程的本地时间（`datetime.now()`），不使用数据库 `NOW()`。
+
+- Docker 部署：`Dockerfile` 已设 `TZ=Asia/Shanghai`，无需处理。
+- 裸机 / systemd：在 service 文件的 `[Service]` 段加 `Environment=TZ=Asia/Shanghai`，或用 `timedatectl set-timezone Asia/Shanghai` 设置系统时区，然后重启 Bot。
+
+### 2.4 关闭自动更新
+
+上线付费功能的 fork 有本地改动，确认 `auto_update.status = false`（默认即关闭；`/config` 里「自动更新bot」显示 ❎）。
+
+`/update_bot` 的行为（P7 起）：
+
+- `auto_update.status` 关闭时，手动 `/update_bot` 也拒绝执行，提示先在 `/config` 打开「自动更新bot」；12:30 的定时更新同样不执行。
+- 执行前要求管理员点按钮二次确认。`/update_bot` 为普通模式，`/update_bot force` 为强制模式，强制模式的确认文案会明确说明「将执行 `git reset --hard`，覆盖本地所有改动」。
+- 拉取来源是配置里的 `auto_update.git_repo`（`https://github.com/<git_repo>.git` 的默认分支），不再依赖本地 `origin`；`git_repo` 必须形如 `owner/repo`。
+- 普通模式只做快进合并（`git merge --ff-only FETCH_HEAD`），本地有分叉时失败、不覆盖；强制模式 `git reset --hard FETCH_HEAD`。任一 git 命令失败即停止，不安装依赖、不重启。
+
+## 3. 数据库迁移
+
+Bot 启动时自动执行 `alembic upgrade head`（`bot/sql_helper/__init__.py` 的 `run_migrations`），无需手动操作。与付费相关的两个版本：
+
+| 版本 | 内容 |
+| --- | --- |
+| `20261209_03` | 新建 `pay_order` 表（订单号、tg、类型、天数、单价、金额、状态、trade_no、支付方式、各时间点、脱敏后的回调原文）及 `tg`、`status` 索引。 |
+| `20261210_04` | `pay_order` 增加 `pay_kind`、`pay_value`（复用支付链接）、`last_query_at`（查单退避）、`fulfill_attempts`、`last_fulfill_at`（补偿重试）。 |
+
+P7 没有新的迁移。
+
+回滚（先备份数据库）：迁移文件在新代码里，所以**先用当前代码降级数据库，再部署旧代码**；反过来旧代码启动时会因为不认识数据库里的版本而迁移失败。在 Bot 目录（Docker 为容器内 `/app`）执行：
+
+```bash
+# 设置 SAKURA_RUNNING_MIGRATIONS=1，防止导入 bot.sql_helper 时自动升级回 head
+SAKURA_RUNNING_MIGRATIONS=1 python3 -c "from alembic import command; from alembic.config import Config; \
+from bot.sql_helper import DATABASE_URL; c = Config('alembic.ini'); \
+c.set_main_option('sqlalchemy.url', DATABASE_URL); command.downgrade(c, '20261209_03')"
+```
+
+- 降到 `20261209_03`：删除 `20261210_04` 新增的 5 列，订单保留。
+- 降到 `20260315_02`：**删除整张 `pay_order` 表和全部订单**，只在彻底撤掉付费功能且已导出订单时使用。
+
+## 4. 上线顺序
+
+1. 备份数据库和 config.json。
+2. 部署代码并启动一次，确认日志出现「数据库迁移完成」，此时 `pay.status` 仍为 `false`。
+3. 配置时区（2.3）、`api`（2.1）、反向代理（2.2），用 curl 验证回调地址。
+4. 在 config.json 填 `gateway_url`、`pid`、`key`、`notify_domain`，重启 Bot。
+5. `/config` →「💳 支付设置」：先把单价临时调到 `0.01`、最少天数调到 `1`，打开付费开关（缺项会被拒绝并列出缺什么）。
+6. 按下面的清单做一笔小额联调；全部通过后把单价、天数改回正式值。
+
+### 首笔小额联调检查清单
+
+- [ ] **下单**：用户面板「💳 购买续期」输入 1 天，选支付宝/微信，收到「前往支付」按钮或二维码，订单号、金额正确；`/pay_order 订单号` 显示 `pending`、`trade_no` 已保存。
+- [ ] **clientip 占位**：下单请求的 `clientip` 固定为 `127.0.0.1`（Telegram 拿不到用户 IP），确认网关没有因此拒单；若拒单，见 known-issues「下单 clientip 固定为 127.0.0.1」。
+- [ ] **回调**：付款后几秒内收到「已收到付款」私聊；日志有「支付回调处理完成 … result=paid」；订单变为 `paid`。
+- [ ] **查单**：`/pay_order 订单号` →「🔍 向网关查单」，显示「已支付」，并确认 **查单响应带 `pid`**（显示「与配置一致」）。若显示「未返回」，对账会一直不生效（见 known-issues「易支付协议细节未对照官方文档和真实网关核验」）。
+- [ ] **对账补单**：临时停掉反向代理再付一笔，2–4 分钟内对账把它转为 `paid`（日志「对账发现回调未送达的到账」）。
+- [ ] **续期**：收到「续期成功」私聊，到期时间正确顺延，订单变为 `fulfilled`；过期用户续期后 Emby 已解封。
+- [ ] **取消订单**：再下一单不付款，点「❌ 取消订单」，提示已取消，订单变为 `expired`。
+- [ ] **注册**：用没有账户的 Telegram 号在开始面板「💳 购买注册」付款，收到「请设置你的 Emby 账户」；发送「用户名 密码 安全码」后 **这条消息被 Bot 删除**（删除失败会收到提醒），Bot 回显用户名请求确认，密码和安全码不显示；点「✅ 确认开通」后进注册队列，收到「创建用户成功」，能用自设密码登录 Emby。
+- [ ] **管理**：`/pay_orders` 能打开；日志、面板回显中搜索商户 key，确认没有出现。
+
+## 5. 用户流程
+
+**购买续期**（已有 Emby 账户）：用户面板「💳 购买续期」→ 发送天数（`min_days`–`max_days`）→ 确认金额并选支付宝/微信 → 收到支付链接按钮或二维码（附「❌ 取消订单」）→ 付款 → 私聊「已收到付款」→ 自动续期，私聊「续期成功 / 新的到期时间」。已过期的账户从付款时起算并在 Emby 侧解封；未到期的顺延。续期规则与续期码完全一致。
+
+**购买注册**（还没有 Emby 账户）：开始面板「💳 购买注册」→ 检查注册名额（满了不能购买）→ 发送天数 → 选支付方式 → 付款 → 私聊提示发送「用户名 密码 安全码」→ 用户发送后 Bot 立即删除这条消息 → 回显用户名并给「✅ 确认开通 / ✏️ 重新输入」→ 确认后进入注册队列建号，成功后私聊账户信息。
+
+- 确认前，解析出的信息只在内存里保存 5 分钟，超时作废，需要重新发送；不写数据库、不写日志。
+- **Bot 不保存付费注册的 Emby 密码**（`emby.pwd` 为空，2026-12-10 决定）：开号成功消息会把密码发给用户这一次，并提示自行保管。之后「服务器」面板的密码显示为「空」，换绑 TG 的提示里密码显示为 `None`，忘记密码请用面板的重置密码功能。安全码 `pwd2` 照常保存。开放注册、注册码等其他方式和已有数据不变。
+- 已付款未开通时，再点「💳 购买注册」或失败消息里的「📝 继续开通」会直接进入输入，不会再下单；`/cancel` 退出输入，订单保留。
+- 付款后的建号不再受注册名额限制（钱付了必须能开号）。
+
+**下单限制**：每人同时最多 1 笔未超时的待支付订单（重复下单会返回原订单的支付链接）；同一用户 60 秒内最多新建 1 单，每小时最多 5 单。
+
+**取消订单**：支付提示上的「❌ 取消订单」只能取消自己的待支付订单。取消前会查一次单：已付款则不取消、直接走到账流程；查单失败或金额不符时不取消（订单到期会自动关闭）。取消后如果用户仍在支付页付了款，回调或对账会照常到账开通。
+
+## 6. 管理员操作
+
+以下入口只对 owner 和 admins 开放（与 `/config` 等管理功能使用同一个权限过滤器 `admins_on_filter`）。
+
+**支付设置**：`/config` →「💳 支付设置」，显示开关、单价、天数范围、订单有效期，以及 `gateway_url`、`pid`、`key`、`notify_domain`、`api.status` 是否已配置（key 只显示「已配置 / 未配置」）。
+
+- 「付费总开关」：打开前检查 `gateway_url`（必须 HTTPS）、`pid`、`key`、`notify_domain` 都已配置且 `api.status` 已开启，缺任何一项拒绝并列出缺什么。关闭不做检查。
+- 「单价 / 最少天数 / 最多天数 / 订单有效分钟」：按提示发送新值，校验通过后写回 config.json；校验规则与启动时一致（单价最多 2 位小数且 > 0，最少天数 >= 1 且不大于最多天数）。
+
+**查单**：`/pay_order 订单号`，或面板「🔍 按订单号查询」，显示状态、tg、类型、天数、金额、trade_no、创建/支付/开通/过期时间、补偿重试次数。
+
+- 「🔍 向网关查单」：实时查询网关，显示支付状态、金额是否与订单一致、返回的 pid 是否与配置一致。只查询、不修改订单。
+- 「🔁 重试开通」：只对「已付款、补偿重试已达上限（8 次）」的订单显示。把重试次数清零后立即再调用一次开通钩子（钩子幂等，与回调、对账并发也只开通一次）；仍失败时订单保持已付款，补偿任务会按原来的退避再自动重试。注册订单的「开通」是重新私聊提醒用户提交开通信息。
+
+**需人工处理的订单**：`/pay_orders`，或面板「🧾 需人工处理订单」，列出两类（每类最多 30 笔）：
+
+1. 创建超过「订单有效期 + 10 分钟」仍是待支付：通常是查单显示已付但金额或 pid 与订单/配置不符（对账有意不处理），或查单一直失败。用「向网关查单」看原因，到网关后台核对。
+2. 已付款、补偿重试已达上限：例如 Emby 长时间不可用、用户删了账户、注册订单用户一直没提交开通信息、付了注册订单的用户已经通过其他途径有了账户。排除原因后点「重试开通」；无法开通的（如已有账户的注册订单）人工改为续期（`/renew`）或退款。
+
+面板暂不提供「手动关闭 / 手动补单」，这两类处理方式见 known-issues。
+
+## 7. 日志关键字
+
+| 日志 | 含义 |
+| --- | --- |
+| `支付回调被拒：验签失败` / `pid 不符` | 回调签名或商户号不对，检查 key / pid 配置，或有人伪造回调。 |
+| `对账发现回调未送达的到账` | 回调没送达、由定时对账补上，检查反向代理。 |
+| `查单金额与订单不符` / `查单返回 pid 与配置不符` | 订单停在待支付，进入「需人工处理」。 |
+| `开通补偿重试已达上限` / `多次提醒仍未提交开通信息` | 进入「需人工处理」，可「重试开通」。 |
+| `创建用户中途失败且删除半成品账户失败，需人工删除` | Emby 上残留了一个没设好密码的账户，按日志里的 ID 手动删除。 |
+| `落库结果无法确认，未删除 Emby 账户，需人工核对` | 付费注册写库异常且重新读取也失败，核对该订单和 Emby 账户。 |
+
+## 8. 已知限制
+
+见 [docs/known-issues.md](known-issues.md)，与付费相关的主要有：尚未与真实网关端到端联调、`clientip` 占位、查单是否返回 `pid`、待输入状态只在进程内存、金额/pid 不符和过期很久才付款的订单需人工处理、只支持单进程部署。

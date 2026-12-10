@@ -229,6 +229,7 @@ class Embyservice(metaclass=Singleton):
         :param password: 用户自设的密码（P6 付费注册）；不传时自动生成 8 位随机密码（原有行为）。不写日志。
         :return: (用户ID, 密码, 过期时间) 或 False
         """
+        user_id = None
         try:
             expiry_date = datetime.now() + timedelta(days=days)
             
@@ -251,6 +252,7 @@ class Embyservice(metaclass=Singleton):
             result = await self._request('POST', f'/emby/Users/{user_id}/Password', json=pwd_data)
             if not result.success:
                 LOGGER.error(f"设置密码失败: {result.error}")
+                await self._cleanup_half_created(user_id, name)
                 return False
             
             # 3. 设置策略
@@ -258,6 +260,7 @@ class Embyservice(metaclass=Singleton):
             result = await self._request('POST', f'/emby/Users/{user_id}/Policy', json=policy)
             if not result.success:
                 LOGGER.error(f"设置策略失败: {result.error}")
+                await self._cleanup_half_created(user_id, name)
                 return False
             
             # 4. 隐藏 emby_block 和 extra_emby_libs 媒体库
@@ -276,7 +279,23 @@ class Embyservice(metaclass=Singleton):
             
         except Exception as e:
             LOGGER.error(f"创建用户异常: {name} - {str(e)}")
+            if user_id:
+                await self._cleanup_half_created(user_id, name)
             return False
+
+    async def _cleanup_half_created(self, user_id: str, name: str) -> None:
+        """
+        建号第 1 步（/Users/New）已成功、后续设置密码或策略失败时，删除这个半成品账户（P7）。
+        否则它没有密码、策略也不对，还占用用户名，用户换不回这个名字。删除失败只记 error，交给人工清理。
+        """
+        try:
+            if await self.emby_del(emby_id=user_id):
+                LOGGER.warning(f"创建用户中途失败，已删除半成品账户: {name} (ID: {user_id})")
+                return
+        except Exception as e:  # emby_del 自己会捕获异常，这里兜底
+            LOGGER.error(f"删除半成品账户异常: {name} (ID: {user_id}) - {type(e).__name__}")
+            return
+        LOGGER.error(f"创建用户中途失败且删除半成品账户失败，需人工删除: {name} (ID: {user_id})")
 
     async def emby_del(self, emby_id: str) -> bool:
         """

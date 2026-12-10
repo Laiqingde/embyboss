@@ -6,10 +6,12 @@ from pyrogram import filters
 from pyrogram.types import Message
 
 from bot import bot, sakura_b, schedall, save_config, prefixes, _open, owner, LOGGER, auto_update, group
+from bot.func_helper import bot_update
 from bot.func_helper.filters import admins_on_filter, user_in_group_on_filter
 from bot.func_helper.fix_bottons import sched_buttons, plays_list_button
 from bot.func_helper.msg_utils import callAnswer, editMessage, deleteMessage, warmup_peer_cache
 from bot.func_helper.scheduler import scheduler
+from pyromod.helpers import ikb
 from bot.scheduler import *
 
 
@@ -209,57 +211,98 @@ async def execute(command, pass_error=True):
 from sys import executable, argv
 
 
+async def execute_rc(command):
+    """执行命令，返回 (退出码, 输出)。"""
+    executor = await create_subprocess_shell(command, stdout=PIPE, stderr=PIPE, stdin=PIPE)
+    stdout, stderr = await executor.communicate()
+    out = b"\n".join(x for x in (stdout.strip(), stderr.strip()) if x)
+    try:
+        text = out.decode()
+    except UnicodeDecodeError:
+        text = out.decode("gbk", errors="replace")
+    return executor.returncode, text
+
+
+async def _update_notify(msg, text):
+    await bot.send_message(chat_id=group[0], text=text) if not msg else await msg.edit(text)
+    LOGGER.info(text)
+
+
 @scheduler.SCHEDULER.scheduled_job('cron', hour='12', minute='30', id='update_bot')
 async def update_bot(force: bool = False, msg: Message = None, manual: bool = False):
     """
-    此为未被测试的代码片段。
+    从配置的 git_repo 更新代码（P7 起）：auto_update.status 关闭时定时任务和手动命令都不执行；
+    普通模式只快进合并，force 才 reset --hard；git 失败则停止、不重启。规则见 bot/func_helper/bot_update.py。
     """
-    # print("update")
-    if not auto_update.status and not manual: return
+    if not auto_update.status:
+        if manual:
+            await _update_notify(msg, bot_update.manual_block_reason(auto_update))
+        return
+    if not bot_update.valid_repo(auto_update.git_repo):
+        return await _update_notify(msg, bot_update.manual_block_reason(auto_update))
     commit_url = f"https://api.github.com/repos/{auto_update.git_repo}/commits?per_page=1"
-    resp = requests.get(commit_url)
-    if resp.status_code == 200:
-        latest_commit = resp.json()[0]["sha"]
-        if latest_commit != auto_update.commit_sha:
-            up_description = resp.json()[0]["commit"]["message"]
-            await execute("git fetch --all")
-            if force:  # 默认不重置，保留本地更改
-                await execute("git reset --hard origin/master")
-            await execute("git pull --all")
-            # await execute(f"{executable} -m pip install --upgrade -r requirements.txt")
-            await execute(f"{executable} -m pip install  -r requirements.txt")
-            text = '【AutoUpdate_Bot】运行成功，已更新bot代码。重启bot中...'
-            if not msg:
-                reply = await bot.send_message(chat_id=group[0], text=text)
-                schedall.restart_chat_id = group[0]
-                schedall.restart_msg_id = reply.id
-            else:
-                await msg.edit(text)
-            LOGGER.info(text)
-            auto_update.commit_sha = latest_commit
-            auto_update.up_description = up_description
-            save_config()
-            os.execl(executable, executable, *argv)
-        else:
-            message = "【AutoUpdate_Bot】运行成功，未检测到更新，结束"
-            await bot.send_message(chat_id=group[0], text=message) if not msg else await msg.edit(message)
-            LOGGER.info(message)
-
+    try:
+        resp = await asyncio.to_thread(requests.get, commit_url, timeout=15)
+    except Exception as e:
+        return await _update_notify(msg, f'【AutoUpdate_Bot】失败，访问 GitHub API 出错：{type(e).__name__}')
+    if resp.status_code != 200:
+        return await _update_notify(
+            msg, f'【AutoUpdate_Bot】失败，请检查 git_repo 是否正确（当前为 `{auto_update.git_repo}`，'
+                 f'形如 `owner/repo`），HTTP {resp.status_code}')
+    latest_commit = resp.json()[0]["sha"]
+    if latest_commit == auto_update.commit_sha:
+        return await _update_notify(msg, "【AutoUpdate_Bot】运行成功，未检测到更新，结束")
+    up_description = resp.json()[0]["commit"]["message"]
+    for command in bot_update.git_commands(auto_update.git_repo, force):
+        code, output = await execute_rc(command)
+        if code != 0:
+            return await _update_notify(msg, bot_update.failed_text(command, output))
+    await execute(f"{executable} -m pip install  -r requirements.txt")
+    text = '【AutoUpdate_Bot】运行成功，已更新bot代码。重启bot中...'
+    if not msg:
+        reply = await bot.send_message(chat_id=group[0], text=text)
+        schedall.restart_chat_id = group[0]
+        schedall.restart_msg_id = reply.id
     else:
-        text = '【AutoUpdate_Bot】失败，请检查 git_repo 是否正确，形如 `berry8838/Sakura_embyboss`'
-        await bot.send_message(chat_id=group[0], text=text) if not msg else await msg.edit(text)
-        LOGGER.info(text)
+        await msg.edit(text)
+    LOGGER.info(text)
+    auto_update.commit_sha = latest_commit
+    auto_update.up_description = up_description
+    save_config()
+    os.execl(executable, executable, *argv)
 
 
+# /update_bot [force]：开关关闭时拒绝；否则先发确认按钮，管理员确认后才执行（P7）。
 @bot.on_message(filters.command('update_bot', prefixes) & admins_on_filter)
 async def get_update_bot(_, msg: Message):
-    delete_task = msg.delete()
-    send_task = bot.send_message(chat_id=msg.chat.id, text='正在更新bot代码，请稍等。。。')
-    results = await asyncio.gather(delete_task, send_task)
-    # results[1] 是发送消息的结果，从中提取 chat_id 和 message_id
-    if len(results) == 2 and isinstance(results[1], Message):
-        reply = results[1]
-        schedall.restart_chat_id = reply.chat.id
-        schedall.restart_msg_id = reply.id
-        save_config()
-        await update_bot(msg=reply, manual=True)
+    await deleteMessage(msg)
+    reason = bot_update.manual_block_reason(auto_update)
+    if reason:
+        return await bot.send_message(chat_id=msg.chat.id, text=reason)
+    force = bot_update.parse_force(msg.command[1:])
+    await bot.send_message(chat_id=msg.chat.id, text=bot_update.confirm_text(auto_update.git_repo, force),
+                           reply_markup=ikb([[('✅ 确认更新', bot_update.confirm_callback(force)),
+                                              ('❌ 取消', bot_update.CB_CANCEL)]]))
+
+
+@bot.on_callback_query(filters.regex(f'^{bot_update.CB_CANCEL}$') & admins_on_filter)
+async def cancel_update_bot(_, call):
+    await callAnswer(call, '已取消')
+    await editMessage(call, '已取消更新。')
+
+
+@bot.on_callback_query(filters.regex(f'^{bot_update.CB_CONFIRM_PREFIX}[01]$') & admins_on_filter)
+async def confirm_update_bot(_, call):
+    force = bot_update.parse_confirm_callback(call.data)
+    reason = bot_update.manual_block_reason(auto_update)  # 确认期间开关可能被关闭
+    if reason:
+        await callAnswer(call, '自动更新已关闭', True)
+        return await editMessage(call, reason)
+    await callAnswer(call, '⏳ 开始更新')
+    LOGGER.info(f"【admin】管理员 {call.from_user.id} 确认更新 bot force={force}")
+    reply = call.message
+    await reply.edit('正在更新bot代码，请稍等。。。')
+    schedall.restart_chat_id = reply.chat.id
+    schedall.restart_msg_id = reply.id
+    save_config()
+    await update_bot(force=force, msg=reply, manual=True)

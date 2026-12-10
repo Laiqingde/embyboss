@@ -223,8 +223,10 @@ def paid_register_precheck(out_trade_no: str, tg: int) -> Tuple[str, Optional[Pa
 
 
 # Emby 建号成功后在一个事务里落库并把订单改为 fulfilled。返回 REG_DONE 或拒绝原因（已回滚，调用方需删除刚建的 Emby 账户）。
-# 字段与现有注册一致：embyid/name/pwd/pwd2、lv='b'、cr=现在、ex=建号时算出的到期时间（现在 + 订单天数）；us 不动（付费注册不消耗资格）。
-def complete_paid_register(out_trade_no: str, tg: int, embyid: str, name: str, pwd: str, pwd2: str,
+# 字段：embyid/name/pwd2、lv='b'、cr=现在、ex=建号时算出的到期时间（现在 + 订单天数）；us 不动（付费注册不消耗资格）。
+# P7（老板 2026-12-10 决定）：付费注册不保存用户自设的 Emby 密码，emby.pwd 写 None（所以本函数不接收密码）；
+# 密码只在开号成功消息里发给用户一次。其他注册方式和老数据不变。
+def complete_paid_register(out_trade_no: str, tg: int, embyid: str, name: str, pwd2: str,
                            ex: datetime, now: Optional[datetime] = None) -> str:
     with Session() as session:
         try:
@@ -238,7 +240,7 @@ def complete_paid_register(out_trade_no: str, tg: int, embyid: str, name: str, p
                 return result
             user.embyid = embyid
             user.name = name
-            user.pwd = pwd
+            user.pwd = None
             user.pwd2 = pwd2
             user.lv = 'b'
             user.cr = now or datetime.now()
@@ -250,6 +252,27 @@ def complete_paid_register(out_trade_no: str, tg: int, embyid: str, name: str, p
         except Exception:
             session.rollback()
             raise
+
+
+# verify_paid_register 的结果（P7）
+VERIFY_COMMITTED = "committed"          # 订单已 fulfilled 且 emby 行的 embyid 就是刚建的账户：已落库
+VERIFY_NOT_COMMITTED = "not_committed"  # 读到了数据，但不是上面的情况：没有落库（或被别的执行者抢先），可以删除刚建的账户
+VERIFY_UNKNOWN = "unknown"              # 重新读取也失败：无法确认，不能删除
+
+
+# complete_paid_register 抛异常时（例如提交后、返回前连接断开）用新连接重新读取，判断这次建的 Emby 账户是否已经落库。
+def verify_paid_register(out_trade_no: str, tg: int, embyid: str) -> str:
+    try:
+        with Session() as session:
+            order = session.get(PayOrder, out_trade_no)
+            user = session.get(Emby, tg)
+            if (order is not None and order.tg == tg and order.status == STATUS_FULFILLED
+                    and user is not None and user.embyid == embyid):
+                return VERIFY_COMMITTED
+            return VERIFY_NOT_COMMITTED
+    except Exception as e:  # noqa: BLE001
+        LOGGER.error(f"【付费注册】重新读取落库结果失败 out_trade_no={log_safe(out_trade_no)} tg={tg}: {type(e).__name__}")
+        return VERIFY_UNKNOWN
 
 
 def _max_fulfill_attempts() -> int:
