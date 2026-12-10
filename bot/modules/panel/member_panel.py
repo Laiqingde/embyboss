@@ -13,6 +13,7 @@ from datetime import timedelta, datetime
 from bot.schemas import ExDate, Yulv
 from bot import bot, LOGGER, _open, emby_line, sakura_b, ranks, group, config, bot_name, schedall
 from pyrogram import filters
+from pyrogram.errors import BadRequest
 from bot.func_helper.concurrency import get_user_lock
 from bot.func_helper.emby import emby
 from bot.func_helper.register_queue import get_register_queue_manager, RegisterJob
@@ -681,15 +682,16 @@ async def pay_renew_go(_, call):
 
 
 # 发送支付消息，续期和注册共用，都带「❌ 取消订单」（P7）。有二维码内容（qrcode/urlscheme/payurl）时发二维码图片，
-# payurl 在图片下再带「🔗 前往支付」按钮；按钮被 Telegram 拒绝（如 BUTTON_URL_INVALID）时改为把链接写进说明文字重发。
-# 二维码发不出去时退回文字消息：payurl 给链接按钮或链接原文，其余给支付内容原文。
+# payurl 在图片下再带「🔗 前往支付」按钮；Telegram 明确拒绝（BadRequest，如 BUTTON_URL_INVALID）时改为把链接写进说明文字重发。
+# 超时、网络错误等其他异常不重发图（图片可能已送达，重发会出现第二张二维码），直接退回文字消息：
+# payurl 给链接按钮或链接原文，其余给支付内容原文。
 async def _send_payment(call, pm, tag, out_trade_no):
     cancel_row = [('❌ 取消订单', renew_flow.cancel_callback(out_trade_no))]
     if pm.qr_content:
         attempts = [(pm.text, [cancel_row])]
         if pm.url:
             attempts = [(pm.text, [[('🔗 前往支付', pm.url, 'url')], cancel_row]),
-                        (f'{pm.text}\n\n支付链接：{pm.url}', [cancel_row])]
+                        (f'{pm.text}\n\n支付链接：`{pm.url}`', [cancel_row])]
         try:
             png = render_qrcode_png(pm.qr_content)
         except Exception as e:
@@ -702,8 +704,11 @@ async def _send_payment(call, pm, tag, out_trade_no):
                 await bot.send_photo(call.from_user.id, photo=photo, caption=caption, reply_markup=ikb(rows))
                 await deleteMessage(call)
                 return
+            except BadRequest as e:
+                LOGGER.error(f"【{tag}】发送支付二维码被拒 tg={call.from_user.id}: {e.ID}")
             except Exception as e:
                 LOGGER.error(f"【{tag}】发送支付二维码失败 tg={call.from_user.id}: {type(e).__name__}")
+                break
     if pm.url:
         ok = await editMessage(call, pm.text, buttons=ikb([[('🔗 前往支付', pm.url, 'url')], cancel_row]))
         if ok is False:  # 链接按钮被 Telegram 拒绝（BUTTON_URL_INVALID）时改为直接给出链接
