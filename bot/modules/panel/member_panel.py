@@ -28,6 +28,12 @@ from bot.modules.commands.exchange import rgs_code
 from bot.sql_helper.sql_code import sql_count_c_code
 from bot.sql_helper.sql_emby import sql_get_emby, sql_update_emby, Emby
 from bot.sql_helper.sql_emby2 import sql_get_emby2, sql_delete_emby2
+from io import BytesIO
+from pyromod.helpers import ikb
+from bot.payments import renew_flow, service as pay_service
+from bot.payments.base import PaymentConfigError, PaymentError, PaymentGatewayError
+from bot.payments.pricing import validate_days
+from bot.payments.qr import render_qrcode_png
 
 # 创号函数
 async def create_user(_, call, stats):
@@ -606,6 +612,83 @@ async def call_wl_exchange(_, call):
         await asyncio.gather(msg.delete(), p_start(_, msg))
     else:
         await rgs_code(_, msg, register_code=msg.text)
+
+
+# 💳 购买续期（P5）：输入天数 → 确认金额并选支付方式 → 下单发支付链接/二维码；到账后由开通钩子续期并私聊结果
+def _pay_renew_allowed(tg):
+    """返回 (pay 配置, 错误提示)。付费关闭或没有 Emby 账户时给出提示。"""
+    pay = pay_service.pay_config()
+    if not pay.status:
+        return pay, '💳 付费续期暂未开放'
+    e = sql_get_emby(tg=tg)
+    if not e:
+        return pay, '⚠️ 数据库没有你，请重新 /start录入'
+    if not e.embyid:
+        return pay, '❓ 购买续期需要先拥有 Emby 账户'
+    return pay, None
+
+
+@bot.on_callback_query(filters.regex(f'^{renew_flow.CB_START}$') & user_in_group_on_filter)
+async def pay_renew_start(_, call):
+    pay, err = _pay_renew_allowed(call.from_user.id)
+    if err:
+        return await callAnswer(call, err, True)
+    await asyncio.gather(callAnswer(call, '💳 购买续期'), deleteMessage(call))
+    msg = await ask_return(call, text=renew_flow.days_prompt_text(pay), button=back_members_ikb)
+    if not msg:
+        return
+    if msg.text == '/cancel':
+        return await asyncio.gather(msg.delete(), p_start(_, msg))
+    try:
+        days = validate_days(msg.text or '', pay.min_days, pay.max_days)
+    except ValueError as e:
+        return await sendMessage(msg, f'⚠️ {e}，请重新点击「💳 购买续期」。', buttons=back_members_ikb, timer=60)
+    amount = renew_flow.amount_for(pay, days)
+    buttons = ikb([[('支付宝', renew_flow.go_callback(days, 'alipay')),
+                    ('微信支付', renew_flow.go_callback(days, 'wxpay'))],
+                   [('❌ 取消', 'closeit')]])
+    await sendMessage(msg, renew_flow.confirm_text(days, amount), buttons=buttons)
+
+
+@bot.on_callback_query(filters.regex(f'^{renew_flow.CB_GO_PREFIX}') & user_in_group_on_filter)
+async def pay_renew_go(_, call):
+    parsed = renew_flow.parse_go_callback(call.data)
+    if parsed is None:
+        return await callAnswer(call, '⚠️ 无效的操作', True)
+    days, pay_type = parsed
+    _, err = _pay_renew_allowed(call.from_user.id)
+    if err:
+        return await callAnswer(call, err, True)
+    await callAnswer(call, '⏳ 正在创建订单…')
+    try:
+        started = await pay_service.start_order(call.from_user.id, 'renew', days, pay_type,
+                                                clientip=renew_flow.PAY_CLIENT_IP)
+    except pay_service.OrderLimitError as e:
+        return await editMessage(call, f'⚠️ {e}', buttons=back_members_ikb)
+    except ValueError as e:
+        return await editMessage(call, f'⚠️ {e}', buttons=back_members_ikb)
+    except PaymentConfigError as e:
+        LOGGER.warning(f"【付费续期】下单失败（配置）tg={call.from_user.id}: {type(e).__name__}")
+        return await editMessage(call, '💳 付费续期暂不可用，请联系管理员。', buttons=back_members_ikb)
+    except PaymentGatewayError:
+        return await editMessage(call, '⚠️ 支付网关暂时不可用，请稍后再试。', buttons=back_members_ikb)
+    except PaymentError:
+        return await editMessage(call, '⚠️ 创建订单失败，请稍后再试。', buttons=back_members_ikb)
+
+    pm = renew_flow.payment_message(started)
+    if pm.url:
+        ok = await editMessage(call, pm.text, buttons=ikb([[('🔗 前往支付', pm.url, 'url')]]))
+        if ok is False:  # 链接按钮被 Telegram 拒绝（BUTTON_URL_INVALID）时改为直接给出链接
+            await editMessage(call, f'{pm.text}\n\n支付链接：{pm.url}')
+        return
+    try:
+        photo = BytesIO(render_qrcode_png(pm.qr_content))
+        photo.name = 'pay.png'
+        await bot.send_photo(call.from_user.id, photo=photo, caption=pm.text)
+        await deleteMessage(call)
+    except Exception as e:
+        LOGGER.error(f"【付费续期】发送支付二维码失败 tg={call.from_user.id}: {type(e).__name__}")
+        await editMessage(call, f'{pm.text}\n\n二维码发送失败，支付内容：`{pm.qr_content}`')
 
 
 @bot.on_callback_query(filters.regex('storeall'))

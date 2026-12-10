@@ -9,10 +9,17 @@
 （订单停在 paid，由 P5 的补偿逻辑重试开通）。
 
 日志：订单号、trade_no 等外部输入一律经 base.log_safe 转义后再写日志，防止换行伪造日志行。
+
+下单限流（P5）：每个用户同时最多 MAX_PENDING_PER_USER 个未超时的 pending 订单，已有时直接返回该订单（复用下单时保存的
+支付链接/二维码，reused=True）；另限制频率：同一用户 ORDER_MIN_INTERVAL_SECONDS 秒内最多新建 1 单、每小时最多
+MAX_ORDERS_PER_HOUR 单。计数直接查 pay_order（按 tg 有索引），不用内存计数：重启不清零，也不需要额外的清理逻辑。
+同一用户并发下单（连点按钮）由进程内的按用户 asyncio 锁串行化，避免两次检查都看到「没有 pending」。
 """
 import asyncio
 import json
+from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
 
@@ -45,7 +52,13 @@ _RAW_EXCLUDED = ("sign", "sign_type", "key")
 Fulfiller = Callable[[PayOrder], Awaitable[Any]]
 _fulfillers: Dict[str, Fulfiller] = {}
 
+# 下单限流（P5）
+MAX_PENDING_PER_USER = 1
+ORDER_MIN_INTERVAL_SECONDS = 60
+MAX_ORDERS_PER_HOUR = 5
+
 PaidNotifier = Callable[[PayOrder], Awaitable[Any]]
+UserMessenger = Callable[[int, str], Awaitable[Any]]
 # 到账通知的超时：Pyrogram 遇到 FloodWait 会就地等待，不能让它拖住后面的开通钩子
 NOTIFY_TIMEOUT_SECONDS = 15
 
@@ -54,6 +67,11 @@ def _pay_config():
     # 延迟读取 bot.pay，便于测试替换配置，也避免导入期依赖 config.json
     import bot
     return bot.pay
+
+
+# 当前付费配置（面板等外部模块用）。
+def pay_config():
+    return _pay_config()
 
 
 # 注册某类订单（register / renew）付款成功后的开通协程；同一 kind 重复注册以后者为准。P5/P6 调用。
@@ -65,6 +83,10 @@ def register_fulfiller(kind: str, fn: Fulfiller) -> None:
 
 def unregister_fulfiller(kind: str) -> None:
     _fulfillers.pop(kind, None)
+
+
+def get_fulfiller(kind: str) -> Optional[Fulfiller]:
+    return _fulfillers.get(kind)
 
 
 # 「已收到付款」私聊通知文案。只确认收款，不承诺已开通（开通由 P5/P6 的钩子负责，可能失败后补偿）。
@@ -86,6 +108,34 @@ def set_paid_notifier(fn: Optional[PaidNotifier]) -> Optional[PaidNotifier]:
     global _paid_notifier
     old, _paid_notifier = _paid_notifier, fn
     return old
+
+
+async def _default_user_messenger(tg: int, text: str) -> None:
+    from bot import bot as client  # 延迟导入：测试和导入期不创建 Pyrogram Client
+    await client.send_message(tg, text)
+
+
+_user_messenger: Optional[UserMessenger] = _default_user_messenger
+
+
+# 替换通用私聊发送函数（开通结果通知等，P5）。测试注入假函数；传 None 关闭。返回原函数。
+def set_user_messenger(fn: Optional[UserMessenger]) -> Optional[UserMessenger]:
+    global _user_messenger
+    old, _user_messenger = _user_messenger, fn
+    return old
+
+
+# 私聊用户一条消息：带超时（FloodWait 会就地等待），失败只记 warning，返回是否发送成功。
+async def send_user_message(tg: int, text: str, what: str = "") -> bool:
+    fn = _user_messenger
+    if fn is None:
+        return False
+    try:
+        await asyncio.wait_for(fn(tg, text), timeout=NOTIFY_TIMEOUT_SECONDS)
+        return True
+    except Exception as e:  # noqa: BLE001
+        LOGGER.warning(f"私聊通知发送失败 tg={tg} {what}: {type(e).__name__}: {log_safe(e, 200)}")
+        return False
 
 
 # 原始参数脱敏并序列化为 JSON：去掉 sign、sign_type 和任何名为 key 的字段。
@@ -124,10 +174,62 @@ class StartedOrder:
     out_trade_no: str
     amount: Decimal
     result: CreateResult
+    # P5：面板展示用。reused=True 表示用户已有未超时的待支付订单，返回的是那一单（天数/支付方式可能与本次请求不同）
+    days: int = 0
+    pay_type: Optional[str] = None
+    expire_at: Optional[datetime] = None
+    reused: bool = False
 
 
-# 下单：校验开关和天数 → 建 pending 订单 → 调网关。网关失败时把订单置为 expired 后抛出原异常（不留 pending 垃圾单）。
-# 参数非法抛 ValueError；配置/开关问题抛 PaymentConfigError；网关失败抛 PaymentGatewayError；建单失败抛 PaymentError。
+class OrderLimitError(PaymentError):
+    """下单被限流（已有待支付订单但无法复用，或下单过于频繁）。消息可直接展示给用户。"""
+
+
+_order_locks: "OrderedDict[int, asyncio.Lock]" = OrderedDict()
+_MAX_ORDER_LOCKS = 1024
+
+
+# 按用户的下单锁（进程内）。超过上限时淘汰未持有的旧锁，避免字典无限增长。
+def _order_lock(tg: int) -> asyncio.Lock:
+    lock = _order_locks.get(tg)
+    if lock is None:
+        lock = _order_locks[tg] = asyncio.Lock()
+        if len(_order_locks) > _MAX_ORDER_LOCKS:
+            for uid in [u for u, lk in _order_locks.items() if not lk.locked() and u != tg]:
+                if len(_order_locks) <= _MAX_ORDER_LOCKS:
+                    break
+                _order_locks.pop(uid, None)
+    else:
+        _order_locks.move_to_end(tg)
+    return lock
+
+
+def _reuse_or_limit(tg: int, pay, now: datetime) -> Optional[StartedOrder]:
+    """已有未超时 pending 时返回可复用的订单；无法复用或频率超限时抛 OrderLimitError；可以新建时返回 None。"""
+    expire = timedelta(minutes=pay.order_expire_minutes)
+    active = sql_order.get_active_pending_orders(tg, now - expire)
+    if len(active) >= MAX_PENDING_PER_USER:
+        latest = active[0]
+        expire_at = latest.created_at + expire
+        if latest.pay_kind and latest.pay_value:
+            result = CreateResult(trade_no=latest.trade_no or "", kind=latest.pay_kind, value=latest.pay_value)
+            return StartedOrder(out_trade_no=latest.out_trade_no, amount=latest.amount, result=result,
+                                days=latest.days, pay_type=latest.pay_type, expire_at=expire_at, reused=True)
+        minutes = max(1, int((expire_at - now).total_seconds() // 60) + 1)
+        raise OrderLimitError(f"你有一笔订单正在创建或待支付，请先完成支付，或约 {minutes} 分钟后订单过期再试")
+    count, latest_at = sql_order.get_order_stats_since(tg, now - timedelta(hours=1))
+    if latest_at is not None and (now - latest_at).total_seconds() < ORDER_MIN_INTERVAL_SECONDS:
+        wait = ORDER_MIN_INTERVAL_SECONDS - int((now - latest_at).total_seconds())
+        raise OrderLimitError(f"下单太频繁，请 {max(wait, 1)} 秒后再试")
+    if count >= MAX_ORDERS_PER_HOUR:
+        raise OrderLimitError(f"一小时内最多下单 {MAX_ORDERS_PER_HOUR} 次，请稍后再试")
+    return None
+
+
+# 下单：校验开关和天数 → 限流（已有待支付订单时直接返回它）→ 建 pending 订单 → 调网关 → 保存支付链接。
+# 网关失败时把订单置为 expired 后抛出原异常（不留 pending 垃圾单）。
+# 参数非法抛 ValueError；配置/开关问题抛 PaymentConfigError；限流抛 OrderLimitError；网关失败抛 PaymentGatewayError；
+# 建单失败抛 PaymentError。
 async def start_order(tg: int, kind: str, days, pay_type: str, clientip: str,
                       gateway: Optional[PaymentGateway] = None) -> StartedOrder:
     pay = _pay_config()
@@ -141,6 +243,17 @@ async def start_order(tg: int, kind: str, days, pay_type: str, clientip: str,
     notify_url = build_notify_url(pay.notify_domain)
     gateway = gateway or EpayGateway.from_config(pay)  # 配置不完整在建单前就失败
 
+    async with _order_lock(tg):
+        now = datetime.now()
+        reused = _reuse_or_limit(tg, pay, now)
+        if reused is not None:
+            LOGGER.info(f"用户已有待支付订单，复用 out_trade_no={log_safe(reused.out_trade_no)} tg={tg}")
+            return reused
+        return await _create_and_submit(tg, kind, days, pay_type, clientip, pay, gateway, notify_url)
+
+
+async def _create_and_submit(tg: int, kind: str, days: int, pay_type: str, clientip: str, pay,
+                             gateway: PaymentGateway, notify_url: str) -> StartedOrder:
     order = sql_order.create_order(tg, kind, days, pay.unit_price)
     if order is None:
         raise PaymentError("创建订单失败")
@@ -155,8 +268,11 @@ async def start_order(tg: int, kind: str, days, pay_type: str, clientip: str,
         closed = sql_order.mark_order_expired(out_trade_no)
         LOGGER.warning(f"网关下单失败，订单置为 expired={closed} out_trade_no={log_safe(out_trade_no)}: {type(e).__name__}")
         raise
+    # 保存失败不影响本次支付，只是之后无法复用链接（用户会被提示等待订单过期）
+    sql_order.set_order_payment(out_trade_no, result.trade_no, pay_type, result.kind, result.value)
     LOGGER.info(f"下单成功 out_trade_no={log_safe(out_trade_no)} tg={tg} kind={kind} days={days} amount={order.amount}")
-    return StartedOrder(out_trade_no=out_trade_no, amount=order.amount, result=result)
+    return StartedOrder(out_trade_no=out_trade_no, amount=order.amount, result=result, days=days, pay_type=pay_type,
+                        expire_at=order.created_at + timedelta(minutes=pay.order_expire_minutes))
 
 
 # 事务内：锁单 → 核对金额 → 迁移为 paid → 提交。返回 (结果, 提交后的订单快照)。

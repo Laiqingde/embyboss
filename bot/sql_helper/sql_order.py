@@ -3,6 +3,8 @@
 
 状态机：pending -> paid -> fulfilled，pending -> expired，expired -> paid（超时后才到账，钱已收到不能丢单，P3 起）；
 其余迁移一律拒绝（返回 False，不改数据）。
+P5 新增：下单时保存支付链接（pay_kind/pay_value，供限流时复用）、对账查单时间 last_query_at（expired 订单查单退避）、
+开通补偿计数 fulfill_attempts/last_fulfill_at（paid 未 fulfilled 订单的重试与退避）。迁移见 20261210_04。
 迁移用带当前状态条件的 UPDATE（WHERE out_trade_no=? AND status=?）实现，并发下也只有一方能成功。
 
 带 session 参数的函数：传入 session 时只在该事务里执行、不提交，由调用方（P3 回调处理）负责 commit/rollback；
@@ -11,9 +13,9 @@
 import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 
-from sqlalchemy import BigInteger, Column, DateTime, Integer, Numeric, String, Text, update
+from sqlalchemy import BigInteger, Column, DateTime, Integer, Numeric, String, Text, and_, func, or_, update
 from sqlalchemy.exc import IntegrityError
 
 from bot import LOGGER
@@ -50,6 +52,14 @@ class PayOrder(Base):
     fulfilled_at = Column(DateTime, nullable=True)
     expired_at = Column(DateTime, nullable=True)
     notify_raw = Column(Text, nullable=True)
+    # P5：下单返回的支付方式（payurl/qrcode/urlscheme）和内容，限流时复用给同一用户
+    pay_kind = Column(String(16), nullable=True)
+    pay_value = Column(Text, nullable=True)
+    # P5：最近一次对账查单时间（expired 订单按过期时长退避查单）
+    last_query_at = Column(DateTime, nullable=True)
+    # P5：paid 未 fulfilled 订单的补偿重试次数与最近一次重试时间
+    fulfill_attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    last_fulfill_at = Column(DateTime, nullable=True)
 
     def __repr__(self):
         return (f"<PayOrder {self.out_trade_no} tg={self.tg} kind={self.kind} days={self.days} "
@@ -127,6 +137,83 @@ def get_unfinished_orders(tg: int) -> List[PayOrder]:
                 .all())
 
 
+# 某用户创建时间晚于 created_after 的 pending 订单（即尚未超时的待支付订单），最新在前。P5 下单限流用。
+def get_active_pending_orders(tg: int, created_after: datetime) -> List[PayOrder]:
+    with Session() as session:
+        return (session.query(PayOrder)
+                .filter(PayOrder.tg == tg, PayOrder.status == STATUS_PENDING, PayOrder.created_at > created_after)
+                .order_by(PayOrder.created_at.desc())
+                .all())
+
+
+# 某用户在 since 之后创建的订单数（任何状态）和其中最新的创建时间。P5 下单频率限制用。
+def get_order_stats_since(tg: int, since: datetime) -> Tuple[int, Optional[datetime]]:
+    with Session() as session:
+        count, latest = (session.query(func.count(PayOrder.out_trade_no), func.max(PayOrder.created_at))
+                         .filter(PayOrder.tg == tg, PayOrder.created_at > since)
+                         .one())
+        return int(count or 0), latest
+
+
+# 下单成功后保存网关返回的支付信息（仅 pending 订单），供重复下单时复用同一支付链接。
+def set_order_payment(out_trade_no: str, trade_no: Optional[str], pay_type: str, pay_kind: str,
+                      pay_value: str) -> bool:
+    with Session() as session:
+        try:
+            result = session.execute(
+                update(PayOrder)
+                .where(PayOrder.out_trade_no == out_trade_no, PayOrder.status == STATUS_PENDING)
+                .values(trade_no=trade_no, pay_type=pay_type, pay_kind=pay_kind, pay_value=pay_value))
+            session.commit()
+            return result.rowcount == 1
+        except Exception as e:
+            session.rollback()
+            LOGGER.error(f"保存支付信息失败 out_trade_no={out_trade_no}: {type(e).__name__}")
+            return False
+
+
+# 记录一次对账查单时间（只改 last_query_at，不改状态）。
+def touch_last_query(out_trade_no: str, now: datetime) -> None:
+    with Session() as session:
+        try:
+            session.execute(update(PayOrder).where(PayOrder.out_trade_no == out_trade_no)
+                            .values(last_query_at=now))
+            session.commit()
+        except Exception as e:
+            session.rollback()
+            LOGGER.warning(f"记录查单时间失败 out_trade_no={out_trade_no}: {type(e).__name__}")
+
+
+# 已付款但未开通、paid_at 不晚于 paid_before、重试次数未达 max_attempts 的订单，最早付款的在前。P5 补偿重试用。
+def get_unfulfilled_paid_orders(paid_before: datetime, max_attempts: int, limit: int = 200) -> List[PayOrder]:
+    with Session() as session:
+        return (session.query(PayOrder)
+                .filter(PayOrder.status == STATUS_PAID, PayOrder.paid_at <= paid_before,
+                        PayOrder.fulfill_attempts < max_attempts)
+                .order_by(PayOrder.paid_at)
+                .limit(limit)
+                .all())
+
+
+# 补偿重试计数：仅当订单仍为 paid 时 fulfill_attempts + 1 并记录时间；返回新的次数，订单已不是 paid 时返回 None。
+def record_fulfill_attempt(out_trade_no: str, now: datetime) -> Optional[int]:
+    with Session() as session:
+        try:
+            result = session.execute(
+                update(PayOrder)
+                .where(PayOrder.out_trade_no == out_trade_no, PayOrder.status == STATUS_PAID)
+                .values(fulfill_attempts=PayOrder.fulfill_attempts + 1, last_fulfill_at=now))
+            if result.rowcount != 1:
+                session.rollback()
+                return None
+            session.commit()
+            return session.get(PayOrder, out_trade_no).fulfill_attempts
+        except Exception as e:
+            session.rollback()
+            LOGGER.error(f"记录开通重试失败 out_trade_no={out_trade_no}: {type(e).__name__}")
+            return None
+
+
 # 创建时间早于 now - expire_minutes 仍为 pending 的订单（供定时任务置为 expired）。
 def get_timeout_pending_orders(expire_minutes: int, now: Optional[datetime] = None,
                                limit: int = 500) -> List[PayOrder]:
@@ -141,7 +228,11 @@ def get_timeout_pending_orders(expire_minutes: int, now: Optional[datetime] = No
 
 # 对账候选（P4）：全部 pending（最早创建的在前），再补 expired_at >= expired_since 的 expired（最近过期的在前），
 # 合计不超过 limit。pending 优先：它们既可能丢了回调，也要靠对账判断是否过期。
-def get_reconcile_candidates(expired_since: datetime, limit: int = 50) -> List[PayOrder]:
+# P5 查单退避：传入 now 和 expired_backoff=[(过期时长上限, 最小查单间隔), ...]（按时长升序）时，expired 订单只有在
+# last_query_at 为空或距今不少于所在档位的间隔时才入选；超出最后一档时长的不入选。在 SQL 里过滤，未到期的订单不占名额。
+def get_reconcile_candidates(expired_since: datetime, limit: int = 50, now: Optional[datetime] = None,
+                             expired_backoff: Optional[Sequence[Tuple[timedelta, timedelta]]] = None
+                             ) -> List[PayOrder]:
     with Session() as session:
         pending = (session.query(PayOrder)
                    .filter(PayOrder.status == STATUS_PENDING)
@@ -151,8 +242,18 @@ def get_reconcile_candidates(expired_since: datetime, limit: int = 50) -> List[P
         rest = limit - len(pending)
         expired = []
         if rest > 0:
+            conds = [PayOrder.status == STATUS_EXPIRED, PayOrder.expired_at >= expired_since]
+            if expired_backoff:
+                now = now or datetime.now()
+                tiers, lower = [], timedelta(0)
+                for upper, interval in expired_backoff:
+                    tiers.append(and_(PayOrder.expired_at <= now - lower, PayOrder.expired_at > now - upper,
+                                      or_(PayOrder.last_query_at.is_(None),
+                                          PayOrder.last_query_at <= now - interval)))
+                    lower = upper
+                conds.append(or_(*tiers))
             expired = (session.query(PayOrder)
-                       .filter(PayOrder.status == STATUS_EXPIRED, PayOrder.expired_at >= expired_since)
+                       .filter(*conds)
                        .order_by(PayOrder.expired_at.desc())
                        .limit(rest)
                        .all())
@@ -186,12 +287,21 @@ def _run_transition(session, out_trade_no: str, from_status: str, to_status: str
             return False
 
 
+# 到账时写入的字段。trade_no/pay_type 为 None 时不覆盖（P5 起下单时已保存，查单结果可能缺这两个字段）。
+def _paid_values(trade_no, pay_type, notify_raw, paid_at) -> dict:
+    values = dict(notify_raw=notify_raw, paid_at=paid_at or datetime.now())
+    if trade_no is not None:
+        values["trade_no"] = trade_no
+    if pay_type is not None:
+        values["pay_type"] = pay_type
+    return values
+
+
 # pending -> paid，记录网关订单号、支付方式和（已脱敏的）原始回调参数。
 def mark_order_paid(out_trade_no: str, trade_no: Optional[str] = None, pay_type: Optional[str] = None,
                     notify_raw: Optional[str] = None, paid_at: Optional[datetime] = None, session=None) -> bool:
     return _run_transition(session, out_trade_no, STATUS_PENDING, STATUS_PAID,
-                           trade_no=trade_no, pay_type=pay_type, notify_raw=notify_raw,
-                           paid_at=paid_at or datetime.now())
+                           **_paid_values(trade_no, pay_type, notify_raw, paid_at))
 
 
 # expired -> paid：订单超时置为 expired 后网关才确认到账。钱已收到，必须转为 paid 以便开通，由调用方记 warning。
@@ -199,8 +309,7 @@ def mark_expired_order_paid(out_trade_no: str, trade_no: Optional[str] = None, p
                             notify_raw: Optional[str] = None, paid_at: Optional[datetime] = None,
                             session=None) -> bool:
     return _run_transition(session, out_trade_no, STATUS_EXPIRED, STATUS_PAID,
-                           trade_no=trade_no, pay_type=pay_type, notify_raw=notify_raw,
-                           paid_at=paid_at or datetime.now())
+                           **_paid_values(trade_no, pay_type, notify_raw, paid_at))
 
 
 # paid -> fulfilled（已给用户开通/续期）。

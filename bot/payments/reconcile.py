@@ -10,13 +10,24 @@
 
 过期窗口：expired 订单在过期后 EXPIRED_LOOKBACK_HOURS 小时内继续查单，用于捕获超时后才付款（扫码页未关闭）的情况。
 
-单次运行有数量（MAX_ORDERS_PER_RUN）和时长（MAX_RUN_SECONDS）上限；单个订单出错只记日志，继续下一个。
-同一进程内同一时刻只跑一个实例（模块级标志，加上调度器的 max_instances=1）。
+查单退避（P5）：pending 订单每轮都查；expired 订单按过期时长退避（EXPIRED_QUERY_BACKOFF：过期 1 小时内每 2 分钟、
+1–6 小时每 10 分钟、6–24 小时每 30 分钟），用订单上的 last_query_at 判断，在 SQL 里过滤，未到时间的订单不占每轮名额。
+一笔一直未付的过期订单一天查单约 96 次（原来约 720 次），减少带 key 请求被网关限流的风险。
+
+已付未开通的补偿重试（P5）：每轮先处理 status=paid、paid_at 超过 FULFILL_RETRY_AFTER_SECONDS 仍未 fulfilled 的订单，
+按 kind 重新调用已注册的开通钩子（钩子本身幂等）。每次重试前 fulfill_attempts + 1 并记 last_fulfill_at；
+重试间隔指数退避（2、4、8…分钟，上限 60 分钟），累计 MAX_FULFILL_ATTEMPTS 次仍失败就不再自动重试，
+记 error 并私聊用户「需人工处理」。没有注册开通钩子的 kind（如 P6 之前的 register）只记日志跳过、不计次数。
+
+单次运行有数量（MAX_ORDERS_PER_RUN、MAX_FULFILL_PER_RUN）和时长（MAX_RUN_SECONDS，补偿与查单共用）上限；
+单个订单出错只记日志，继续下一个。同一进程内同一时刻只跑一个实例（模块级标志，加上调度器的 max_instances=1）。
 """
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
+
+from bot.sql_helper.sql_order import PayOrder
 
 from bot import LOGGER
 from bot.payments import service
@@ -30,6 +41,22 @@ EXPIRED_LOOKBACK_HOURS = 24
 MAX_ORDERS_PER_RUN = 50
 # 小于调度间隔，保证一轮在下一轮触发前结束；单次查单另有网关超时（epay_gateway.DEFAULT_TIMEOUT）
 MAX_RUN_SECONDS = 90
+# 调度抖动容差：判断「距上次是否已满 N 分钟」时少算 30 秒，避免因触发时间的毫秒误差错过一整轮
+SCHEDULE_GRACE_SECONDS = 30
+
+# expired 订单的查单退避：(过期时长上限, 最小查单间隔)，按时长升序；最后一档的上限等于 EXPIRED_LOOKBACK_HOURS
+EXPIRED_QUERY_BACKOFF = (
+    (timedelta(hours=1), timedelta(minutes=2)),
+    (timedelta(hours=6), timedelta(minutes=10)),
+    (timedelta(hours=EXPIRED_LOOKBACK_HOURS), timedelta(minutes=30)),
+)
+
+# 已付未开通的补偿重试
+FULFILL_RETRY_AFTER_SECONDS = 60      # paid 超过这么久仍未 fulfilled 才补偿（给回调里的首次开通留时间）
+MAX_FULFILL_ATTEMPTS = 8              # 补偿重试上限（不含 handle_paid 里的首次开通），约覆盖付款后 3 小时
+FULFILL_BACKOFF_BASE_SECONDS = 120    # 第 n 次重试后至少等 base * 2^(n-1) 秒再试
+FULFILL_BACKOFF_MAX_SECONDS = 3600
+MAX_FULFILL_PER_RUN = 20
 
 _running = False
 
@@ -45,6 +72,10 @@ class ReconcileStats:
     mismatch: int = 0      # 金额或 pid 不符
     errors: int = 0        # 查单失败等
     truncated: bool = False  # 因时长上限提前结束
+    fulfill_retried: int = 0  # 本轮补偿重试的订单数
+    fulfill_ok: int = 0
+    fulfill_failed: int = 0
+    fulfill_gave_up: int = 0  # 本轮达到重试上限、转人工的订单数
 
 
 # 跑一轮对账。gateway/now/clock 供测试注入；返回统计。不抛异常。
@@ -68,21 +99,81 @@ async def reconcile_once(gateway: Optional[PaymentGateway] = None, now: Optional
             LOGGER.warning(f"支付对账跳过：{log_safe(e, 200)}")
             stats.skipped = "config"
             return stats
-        await _run(gateway, pay, now or datetime.now(), clock, stats)
+        now = now or datetime.now()
+        started = clock()
+        await _retry_unfulfilled(now, clock, started, stats)
+        await _run(gateway, pay, now, clock, started, stats)
     except Exception as e:  # noqa: BLE001  定时任务不能把异常抛给调度器
         LOGGER.error(f"支付对账异常中止: {type(e).__name__}: {log_safe(e, 200)}")
     finally:
         _running = False
-    if stats.checked:
+    if stats.checked or stats.fulfill_retried:
         LOGGER.info(f"支付对账完成 {stats}")
     return stats
 
 
-async def _run(gateway: PaymentGateway, pay, now: datetime, clock, stats: ReconcileStats) -> None:
-    started = clock()
+def _grace() -> timedelta:
+    return timedelta(seconds=SCHEDULE_GRACE_SECONDS)
+
+
+# 第 attempts 次补偿重试之后，至少要等多久才能再试。
+def fulfill_backoff(attempts: int) -> timedelta:
+    seconds = FULFILL_BACKOFF_BASE_SECONDS * (2 ** max(attempts - 1, 0))
+    return timedelta(seconds=min(seconds, FULFILL_BACKOFF_MAX_SECONDS))
+
+
+def _fulfill_due(order: PayOrder, now: datetime) -> bool:
+    attempts = order.fulfill_attempts or 0
+    if attempts == 0 or order.last_fulfill_at is None:
+        return True
+    return now - order.last_fulfill_at >= fulfill_backoff(attempts) - _grace()
+
+
+def gave_up_text(order: PayOrder) -> str:
+    return (f"⚠️ 你的订单已付款，但自动开通多次失败\n订单号：{order.out_trade_no}\n"
+            f"已转人工处理，请联系管理员并提供订单号。")
+
+
+async def _retry_unfulfilled(now: datetime, clock, started: float, stats: ReconcileStats) -> None:
+    paid_before = now - timedelta(seconds=FULFILL_RETRY_AFTER_SECONDS)
+    candidates = [o for o in sql_order.get_unfulfilled_paid_orders(paid_before, MAX_FULFILL_ATTEMPTS)
+                  if _fulfill_due(o, now)]
+    for order in candidates[:MAX_FULFILL_PER_RUN]:
+        if clock() - started > MAX_RUN_SECONDS:
+            stats.truncated = True
+            LOGGER.warning(f"支付对账超过 {MAX_RUN_SECONDS} 秒，剩余补偿留到下一轮")
+            return
+        no = order.out_trade_no
+        fn = service.get_fulfiller(order.kind)
+        if fn is None:
+            LOGGER.info(f"已付款订单的 {order.kind} 尚未注册开通钩子，跳过补偿 out_trade_no={log_safe(no)}")
+            continue
+        attempt = sql_order.record_fulfill_attempt(no, now)
+        if attempt is None:  # 已不是 paid（刚被别的执行者开通）或记录失败，本轮不重试
+            continue
+        stats.fulfill_retried += 1
+        try:
+            await fn(order)
+        except Exception as e:  # noqa: BLE001  单个订单失败不影响其他订单
+            stats.fulfill_failed += 1
+            detail = (f"out_trade_no={log_safe(no)} kind={order.kind} tg={order.tg} attempt={attempt}: "
+                      f"{type(e).__name__}: {log_safe(e, 200)}")
+            if attempt >= MAX_FULFILL_ATTEMPTS:
+                stats.fulfill_gave_up += 1
+                LOGGER.error(f"开通补偿重试已达上限 {MAX_FULFILL_ATTEMPTS} 次，需人工处理 {detail}")
+                await service.send_user_message(order.tg, gave_up_text(order), what=f"开通失败 {log_safe(no)}")
+            else:
+                LOGGER.warning(f"开通补偿重试失败，订单保持 paid {detail}")
+            continue
+        stats.fulfill_ok += 1
+        LOGGER.info(f"开通补偿重试完成 out_trade_no={log_safe(no)} kind={order.kind} attempt={attempt}")
+
+
+async def _run(gateway: PaymentGateway, pay, now: datetime, clock, started: float, stats: ReconcileStats) -> None:
     expire_before = now - timedelta(minutes=pay.order_expire_minutes)
+    backoff = [(upper, interval - _grace()) for upper, interval in EXPIRED_QUERY_BACKOFF]
     orders = sql_order.get_reconcile_candidates(now - timedelta(hours=EXPIRED_LOOKBACK_HOURS),
-                                                limit=MAX_ORDERS_PER_RUN)
+                                                limit=MAX_ORDERS_PER_RUN, now=now, expired_backoff=backoff)
     for order in orders:
         if clock() - started > MAX_RUN_SECONDS:
             stats.truncated = True
@@ -90,6 +181,7 @@ async def _run(gateway: PaymentGateway, pay, now: datetime, clock, stats: Reconc
             break
         stats.checked += 1
         no = order.out_trade_no
+        sql_order.touch_last_query(no, now)  # 查单前记录：查单失败也算一次，退避同样生效
         try:
             result = await service.confirm_by_query(no, gateway=gateway)
         except Exception as e:  # noqa: BLE001  单个订单失败不影响其他订单；查单失败本轮不过期

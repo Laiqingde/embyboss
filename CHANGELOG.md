@@ -2,6 +2,82 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-10（P5：购买续期）
+
+> 「付费购买注册和续期」8 阶段计划的第 5 阶段，第一个用户可用的付费功能：用户面板「💳 购买续期」、付款后自动续期、已付未开通的补偿重试、下单限流，以及评审追加的对账查单退避。不含购买注册（P6）、管理面板和上线文档（P7）。状态：已提交至分支 `feat/pay-p5-renew`，等待 PR 合并，尚未部署；`pay.status` 默认关闭，关闭时面板不显示按钮、对账每轮直接返回，运行时行为不变。新增迁移 `20261210_04`，合并后首次启动会自动执行。
+
+### 新增
+
+- **涉及文件**：`bot/payments/entitlements.py`（新增）、`bot/modules/commands/exchange.py`
+- 公共续期函数 `renew(tg, days, *, session, now=None)`：在调用方事务中 `SELECT ... FOR UPDATE` 锁定 emby 行并续期（核心规则在 `apply_renew`），`enable_emby_account(embyid)` 负责 Emby 侧解封。规则从 `exchange._redeem_renew_code_atomic` 原样抽出：未过期顺延；已过期从现在起算、`lv` 为 `c` 时改回 `b`、需要解封；`ex` 为空按现在计算且不视为过期；`lv=c` 但未到期（如管理员手动封禁）只顺延不解封；白名单 `lv=a` 不变。为什么抽取：续期码和付费续期必须是同一套规则，分两份实现迟早不一致。续期码改为调用 `renew()` 和 `enable_emby_account()`，锁顺序（先用户后续期码）、返回字段、提示文案、「解封失败只记日志」都不变。
+- 开通钩子 `fulfill_renew`（`kind=renew`，由 `bot/scheduler/pay_reconcile.py` 导入时 `install_fulfillers()` 注册；回调和对账在同一进程，注册一次两条路径都生效）。顺序与失败处理：
+  1. 不加锁预读：订单已 `fulfilled` 直接返回 `already`；不是 `paid` 跳过；用户没有 Emby 账户抛错（订单保持 `paid`）。
+  2. 用户已过期时先在 Emby 侧解封。为什么放在数据库事务之前：Emby 调用无法回滚，先做它、失败就什么都不写，订单保持 `paid` 等补偿重试；解封本身幂等，重复执行无副作用。反过来「先写库再解封」，解封失败时用户已续期却仍被封，而且无法通过重试修复。
+  3. 一个事务内：锁订单 → 仍是 `paid` 才继续（否则说明别的执行者已完成，返回 `already`）→ 锁 emby 行 `renew()` → 订单条件 UPDATE `paid → fulfilled` → 提交。天数只在这一步加，受订单行锁和状态双重保护，回调、对账、补偿重试并发或重复执行都只加一次。
+  4. 提交后：若预读时未过期、事务里发现刚好到期（第 2 步没解封），补做一次解封，失败只记日志（与续期码一致）；然后私聊用户「续期成功 / 续期天数 / 新的到期时间」（已过期的加一句「账户已恢复正常使用」）。只有真正把订单改为 `fulfilled` 的那次执行发通知。
+- 到账通知与结果通知：P4 的「已收到付款……正在为你处理，结果会另行通知」保持不变，开通成功后再发一条续期结果；两条消息内容不重复。开通失败时用户只会收到第一条，补偿重试成功后才收到第二条。
+- **涉及文件**：`bot/payments/reconcile.py`、`bot/sql_helper/sql_order.py`
+- 已付未开通的补偿重试：每轮对账先处理 `status=paid`、`paid_at` 超过 60 秒（`FULFILL_RETRY_AFTER_SECONDS`，给回调里的首次开通留时间）仍未 `fulfilled` 的订单，按 `kind` 重新调用已注册的开通钩子。每次重试前用条件 UPDATE（仍是 `paid` 才命中）把 `fulfill_attempts + 1`、记 `last_fulfill_at`；间隔指数退避 2、4、8、16、32、60、60 分钟（上限 60 分钟，判断时留 30 秒调度容差），累计 `MAX_FULFILL_ATTEMPTS = 8` 次仍失败就不再自动重试，记 error「需人工处理」并私聊用户转人工。每轮最多 `MAX_FULFILL_PER_RUN = 20` 单，与查单共用 90 秒时长上限。没有注册钩子的 `kind`（P6 之前的 `register`）只记 info 跳过、不计次数。为什么记次数而不是无限重试：永久性失败（用户删了 Emby 账户）会每轮刷日志、占名额，必须有终点交给人工。
+- 对账查单退避（评审追加，风险 2）：pending 订单仍每轮都查；expired 订单按过期时长退避——过期 1 小时内每 2 分钟、1–6 小时每 10 分钟、6–24 小时每 30 分钟（`EXPIRED_QUERY_BACKOFF`），依据订单新字段 `last_query_at`（查单前记录，查单失败也算一次）。过滤放在 SQL 里（`get_reconcile_candidates(now=, expired_backoff=)`），未到时间的订单不占每轮 50 单的名额。效果：一笔一直未付的过期订单 24 小时内查单从约 720 次降到 95 次（测试按 2 分钟一轮模拟实测），每次都带 key，降低被网关限流的风险。
+- **涉及文件**：`bot/payments/service.py`
+- 下单限流（评审要求）：
+  - 每个用户同时最多 `MAX_PENDING_PER_USER = 1` 个未超时的 pending 订单。已有时直接返回该订单（`StartedOrder.reused=True`），复用下单时保存的支付链接/二维码（新字段 `pay_kind`/`pay_value`，下单成功后由 `set_order_payment` 写入，同时写入 `trade_no`、`pay_type`）；没保存到链接（例如另一笔正在下单）时提示「请先完成支付，或约 N 分钟后订单过期再试」。已超时但对账还没置为 expired 的 pending 不计入。
+  - 频率：同一用户 60 秒内最多新建 1 单（`ORDER_MIN_INTERVAL_SECONDS`），每小时最多 5 单（`MAX_ORDERS_PER_HOUR`），超限抛 `OrderLimitError`（文案可直接给用户看）。
+  - 选择数据库计数而不是内存计数：`pay_order` 按 `tg` 有索引，查询便宜；重启不清零，不需要清理过期计数的逻辑。同一用户连点按钮的并发由进程内按用户的 `asyncio.Lock` 串行化（有上限 1024 个，超出淘汰未持有的锁），否则两次检查会同时看到「没有 pending」。
+  - 为什么要限流：防止用户反复下单把 pending 订单堆满对账每轮 50 单的名额，也减少对网关的请求。
+  - 参数校验（开关、类型、支付方式、天数）仍在限流之前，错误提示优先。
+- 通用私聊发送 `send_user_message(tg, text)`（15 秒超时，失败只记 warning）和 `set_user_messenger()`（测试注入），`get_fulfiller(kind)`，公开的 `pay_config()`。
+- **涉及文件**：`bot/payments/renew_flow.py`（新增）、`bot/modules/panel/member_panel.py`、`bot/func_helper/fix_bottons.py`
+- 用户面板「💳 购买续期」：只在已有 Emby 账户的用户面板（`members_ikb(account=True)`）且 `pay.status` 开启时显示（`pay_renew_visible`）。流程：点按钮 → 提示单价、最少/最多天数 → 用户发送天数（`ask_return`，与续期码输入一致，`/cancel` 退出）→ `validate_days` 校验 → 显示应付金额，选「支付宝 / 微信支付」（回调数据 `payrenew_go-{天数}-{方式}`）→ `start_order` → 按 `CreateResult.kind` 发送：`payurl` 发「前往支付」链接按钮（Telegram 拒绝该链接时改为正文给出链接），`qrcode` 用 `render_qrcode_png` 生成图片发送，`urlscheme` 发二维码并在说明里附上原文（Telegram 链接按钮只接受 http(s)/tg 链接）；附订单号、天数、金额和截止时间；复用已有订单时提示「你已有一笔待支付的订单」。点按钮和选择支付方式时都会重新检查开关和账户。纯逻辑（文案、回调解析、消息组织）放在 `renew_flow.py`，便于单测。
+- clientip：Telegram 拿不到用户 IP，统一传占位 `127.0.0.1`（`PAY_CLIENT_IP`）；网关是否接受需联调确认（见 known-issues）。
+
+### 修改
+
+- **涉及文件**：`bot/sql_helper/sql_order.py`
+- `mark_order_paid` / `mark_expired_order_paid`：`trade_no`、`pay_type` 为 `None` 时不再覆盖。为什么：P5 起下单时就保存了这两个字段，查单结果可能缺字段，不能用空值抹掉。
+- 新增 `get_active_pending_orders`、`get_order_stats_since`、`set_order_payment`、`touch_last_query`、`get_unfulfilled_paid_orders`、`record_fulfill_attempt`；`get_reconcile_candidates` 新增可选参数 `now`、`expired_backoff`（不传时行为与 P4 相同）。
+
+### 数据库迁移
+
+- **涉及文件**：`bot/sql_helper/alembic/versions/20261210_04_pay_order_fulfill_retry.py`
+- `pay_order` 新增列：`pay_kind VARCHAR(16)`、`pay_value TEXT`、`last_query_at DATETIME`、`fulfill_attempts INT NOT NULL DEFAULT 0`、`last_fulfill_at DATETIME`，均可空或有默认值，已有订单不受影响。升级只补缺的列（兼容未装 alembic 时 `create_all` 已建过的情况）；降级用 `batch_alter_table` 删除这些列（SQLite 自动重建表，MySQL 为普通 `ALTER TABLE ... DROP COLUMN`），不删订单。
+- 回滚方式：`alembic downgrade 20261209_03`，再 revert 本次提交。
+
+### 测试
+
+- **涉及文件**：`tests/test_renew_code_regression.py`（新增 12 个）、`tests/renew_helpers.py`、`tests/test_pay_renew.py`（新增 30 个）、`tests/test_pay_order_limit.py`（新增 13 个）、`tests/test_migration.py`（改 3 个、新增 2 个）、`tests/test_pay_reconcile.py`、`tests/conftest.py`
+- 续期码回归：按文件路径加载真实的 `exchange.py`（Pyrogram、Emby、消息工具换成桩），走完整的 `rgs_code`，覆盖未过期顺延、已过期从现在起算并解封、`lv=c` 过期自动解封、`lv=c` 未到期不解封、白名单过期保持 `lv=a`、`ex` 为空、解封抛异常只记日志且照常续期、已用码/无效码/无账户/注册码用于续期被拒、同一码用两次只生效一次。**这组用例先单独提交（`test:` 提交），在抽取前的代码上 12 个全部通过；抽取后同一组用例不改一行再次全部通过。**
+- 付费续期：`apply_renew` 规则；未过期顺延（不调 Emby）、已过期从现在起算并解封、被封用户解封、白名单保持；结果通知含新到期时间且只发一次、与到账通知不重复。
+- 幂等：同一订单 `fulfill_renew` 两次只加一次天数；重复回调不重复开通；pending 订单跳过；预读后、加锁前被别的执行者完成时锁内复查返回 `already` 不加天数；预读时未过期、事务内刚到期时提交后补做解封。
+- Emby 失败（返回 False、抛异常两种）：订单保持 `paid`、emby 表不变、无结果通知；付款不足 1 分钟不补偿；之后补偿重试成功变 `fulfilled`、`fulfill_attempts=1`、天数只加一次，再跑一轮不重复。无 Emby 账户保持 `paid`。
+- 补偿重试：退避（第 1 次后 1 分钟不重试、2 分钟重试；第 2 次后 2 分钟不重试、4 分钟重试）、达到上限记 error 并私聊用户转人工、之后不再重试；退避序列 2/4/8/16/32/60/60/60 分钟；没有钩子的 `kind` 跳过且不计次数；每轮数量上限。
+- 查单退避：8 组参数覆盖三个档位的「到时间查 / 没到时间不查」和窗口外不查；pending 每轮都查且查单失败也记录 `last_query_at`；24 小时模拟查单 95 次；未到时间的订单不占名额；退避档位内到账仍能转为 `paid`。
+- 限流：已有 pending 时返回原订单和原支付链接、不调网关不建单；没保存支付链接时拒绝；已超时 pending 不计入；不同用户互不影响；并发双击只建 1 单；网关失败后 60 秒内拒绝、61 秒后放行；1 小时 5 单后拒绝、最早一单滑出窗口后放行；参数错误优先于限流。
+- 面板纯逻辑：开关关闭/无账户时按钮不显示；提示文案含单价和天数范围；回调数据往返与非法输入；三种 `CreateResult.kind` 的消息组织；二维码可渲染。
+- 迁移：SQLite 上 `20261209_03 → 20261210_04` 升级（已有订单保留、`fulfill_attempts` 为 0）、降级（列删除、订单保留）、再升级；MySQL 方言 offline SQL 检查 `ADD COLUMN`/`DROP COLUMN`。
+- 变异验证：把 `apply_renew` 中 `lv` 从 `c` 改回 `b` 的一行去掉，续期码回归和付费续期共 7 个用例失败；去掉 `_fulfill_tx` 锁内的状态复查，`test_tx_rechecks_status_under_lock` 失败。恢复后全部通过。
+
+### 验证
+
+- 本地（Windows，uv `.venv`，Python 3.10，去掉 `uvloop` 的依赖副本）：`.venv/Scripts/python -m pytest -q` → 274 passed（原 217 + 新增 57）。
+- MySQL 实测：在测试服务器上用一次性 `mysql:5.7`（5.7.44，数据目录 tmpfs）+ `--rm python:3.10-slim`，专用 `--internal` 网络、不映射端口，运行 `scripts/pay_mysql_renew_check.py` 3 次，全部通过：
+  - 迁移：空库 `upgrade head` 到 `20261210_04`，`SHOW CREATE TABLE` 确认 5 个新列（`fulfill_attempts int(11) NOT NULL DEFAULT '0'`）；`downgrade 20261209_03` 后新列删除、已有订单保留；再次 `upgrade` 成功，旧订单 `fulfill_attempts=0`。
+  - 开通并发：20 轮 × 4 个线程用 `threading.Barrier` 同时对同一 `paid` 订单 `fulfill_renew`，每轮恰好 1 个 `fulfilled` + 3 个 `already`，未过期用户 `ex` 精确等于原值 + 30 天，过期用户从现在起算且 `lv` 改回 `b`，结果通知 1 次。
+  - 补偿与直接开通并发：20 轮，补偿任务 `reconcile_once` 与直接 `fulfill_renew` 同时处理同一订单，天数只加一次、通知 1 次。
+  - Emby 失败：订单保持 `paid`、emby 行不变；Emby 恢复后补偿重试变为 `fulfilled`、`fulfill_attempts=1`、`lv` 改回 `b`。
+  - 清理：测试前记录基线（镜像、容器、网络、卷、`/root` 目录、磁盘占用）；测试后删除容器 `p5rn-mysql`、网络 `p5rn-net`、专用目录和上传的压缩包，以及本次新拉的 `mysql:5.7`、`python:3.10-slim` 镜像；与基线逐项 `diff` 无差异，无悬空镜像；未触碰机器上的其他容器。
+- 未做：没有测试用 Telegram Bot、Emby 和真实易支付商户，面板交互、真实网关和真实 Emby 解封留到最终验收联调（见 known-issues）。
+
+### 文档
+
+- **涉及文件**：`docs/known-issues.md`
+- 移除「付款成功后尚未开通（开通钩子未实现）」：P5 已实现续期开通与补偿重试。新增：购买注册付款后尚未开通（P6）、补偿重试达到上限需人工处理、clientip 固定为 127.0.0.1、付费续期不解除未到期的封禁、网关下单失败后 60 秒内不能重下、查单退避推迟过期后付款的发现、未装 alembic 时不补列、尚未端到端联调；「对账单实例只在进程内生效」补充下单锁也是进程内的。
+
+### 调查结论
+
+- 续期码原实现中「是否解封」只看「是否已过期」，不看 `lv`：过期的 `lv=b`（到期检测还没跑到）和 `lv=a` 也会调用解封；未到期的 `lv=c` 不解封。付费续期沿用同一规则，没有另做判断。
+- 续期码的 Emby 解封在数据库提交之后、失败只记日志；付费续期改为数据库事务之前、失败即中止。两者顺序不同：续期码保持原样（推断原设计意图：码在同一事务里已被消耗，Emby 失败时不应让用户白用一张码，所以先写库）；付费订单有补偿重试兜底，可以「Emby 成功才写库」，避免出现「已续期但仍被封」。
+
 ## 2026-12-10（P4：定时对账与订单过期）
 
 > 「付费购买注册和续期」8 阶段计划的第 4 阶段：定时对账、订单过期、到账私聊通知，以及日志注入修复。不含注册/续期的开通动作和用户面板（P5/P6）、管理面板和文档（P7）。状态：已提交至分支 `feat/pay-p4-reconcile`，等待 PR 合并，尚未部署；`pay.status` 默认关闭，关闭时对账任务每轮直接返回，运行时行为不变。
