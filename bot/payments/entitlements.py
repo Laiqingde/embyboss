@@ -252,6 +252,27 @@ def complete_paid_register(out_trade_no: str, tg: int, embyid: str, name: str, p
             raise
 
 
+# verify_paid_register 的结果（P7）
+VERIFY_COMMITTED = "committed"          # 订单已 fulfilled 且 emby 行的 embyid 就是刚建的账户：已落库
+VERIFY_NOT_COMMITTED = "not_committed"  # 读到了数据，但不是上面的情况：没有落库（或被别的执行者抢先），可以删除刚建的账户
+VERIFY_UNKNOWN = "unknown"              # 重新读取也失败：无法确认，不能删除
+
+
+# complete_paid_register 抛异常时（例如提交后、返回前连接断开）用新连接重新读取，判断这次建的 Emby 账户是否已经落库。
+def verify_paid_register(out_trade_no: str, tg: int, embyid: str) -> str:
+    try:
+        with Session() as session:
+            order = session.get(PayOrder, out_trade_no)
+            user = session.get(Emby, tg)
+            if (order is not None and order.tg == tg and order.status == STATUS_FULFILLED
+                    and user is not None and user.embyid == embyid):
+                return VERIFY_COMMITTED
+            return VERIFY_NOT_COMMITTED
+    except Exception as e:  # noqa: BLE001
+        LOGGER.error(f"【付费注册】重新读取落库结果失败 out_trade_no={log_safe(out_trade_no)} tg={tg}: {type(e).__name__}")
+        return VERIFY_UNKNOWN
+
+
 def _max_fulfill_attempts() -> int:
     from bot.payments.reconcile import MAX_FULFILL_ATTEMPTS  # 延迟导入，避免循环依赖
     return MAX_FULFILL_ATTEMPTS

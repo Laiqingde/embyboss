@@ -5,7 +5,10 @@
 - 入队和处理都跳过注册名额检查（名额已在付款前检查过；钱付了必须能开号），也不检查/扣除注册资格 us；
 - Emby 密码用用户自设的 job.password（不自动生成），密码不写日志、不回显；
 - 建号成功后由 entitlements.complete_paid_register 在订单行锁内写 emby 表并把订单 paid -> fulfilled；
-  落库被拒（订单已开通、该 tg 已有账户等）或异常时删除刚建的 Emby 账户，保证一个订单最多一个账户；
+  落库被拒（订单已开通、该 tg 已有账户等）时删除刚建的 Emby 账户，保证一个订单最多一个账户；
+- 落库抛异常时结果不明（P7）：数据库可能已提交、只是连接在返回前断开。先用新连接重新读订单和 emby 行
+  （entitlements.verify_paid_register）：已落库（订单 fulfilled 且 embyid 是刚建的账户）按成功处理、不删除；
+  确认未落库才删除；读也失败就不删除，记 error 转人工（宁可留一个待人工核对的账户，也不能删掉已开通用户的账户）；
 - 建号失败时订单保持 paid，私聊失败原因，并重新设置待输入状态，用户可以直接重新提交。
 """
 import asyncio
@@ -215,7 +218,7 @@ class RegisterQueueManager:
 
         await self._safe_edit(
             job.status_message,
-            f'🆗 已进入处理\n\n订单号：`{no}`\n用户名：**{job.username}**  安全码：**{job.pwd2}** \n\n'
+            f'🆗 已进入处理\n\n订单号：`{no}`\n用户名：**{job.username}**\n\n'
             f'__正在为您初始化账户，更新用户策略__......',
         )
         data = await emby.emby_create(name=job.username, days=order.days, password=job.password)
@@ -234,14 +237,28 @@ class RegisterQueueManager:
             done = await asyncio.to_thread(ent.complete_paid_register, no, job.user_id, eid, job.username, pwd,
                                            job.pwd2, ex)
         except Exception as e:
-            LOGGER.error(f"【付费注册】落库异常 tg={job.user_id} out_trade_no={log_safe(no)}: {type(e).__name__}")
+            LOGGER.error(f"【付费注册】落库异常，结果不明，重新读取确认 tg={job.user_id} out_trade_no={log_safe(no)}: "
+                         f"{type(e).__name__}")
             done = None
-        if done != ent.REG_DONE:
-            await self._rollback_created_account(job.user_id, eid, f"付费注册落库未完成 result={done}")
-            if done is None:
+        if done is None:
+            state = await asyncio.to_thread(ent.verify_paid_register, no, job.user_id, eid)
+            if state == ent.VERIFY_COMMITTED:
+                LOGGER.warning(f"【付费注册】落库异常但数据已提交，按成功处理 tg={job.user_id} out_trade_no={log_safe(no)}")
+                done = ent.REG_DONE
+            elif state == ent.VERIFY_UNKNOWN:
+                LOGGER.error(f"【付费注册】落库结果无法确认，未删除 Emby 账户，需人工核对 tg={job.user_id} "
+                             f"out_trade_no={log_safe(no)} embyid={eid}")
+                return await self._safe_edit(
+                    job.status_message,
+                    f"⚠️ 账户开通结果暂时无法确认，已转人工核对，请勿重复提交。\n"
+                    f"请稍后在用户面板查看，或联系管理员并提供订单号：`{no}`")
+            else:
+                await self._rollback_created_account(job.user_id, eid, "付费注册落库异常且确认未落库")
                 register_flow.pending_inputs.set(job.user_id, no)
                 return await self._safe_edit(job.status_message,
                                              f"❌ 账户初始化失败，订单仍有效，请稍后重新提交。\n订单号：`{no}`", retry_ikb)
+        if done != ent.REG_DONE:
+            await self._rollback_created_account(job.user_id, eid, f"付费注册落库未完成 result={done}")
             return await self._paid_rejected(job, done, order)
 
         tem_adduser()
