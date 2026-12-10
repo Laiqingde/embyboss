@@ -217,7 +217,7 @@
 ## media206：Bot 账号 susu 的 host 仍为 '%'
 
 - 影响范围：`mysql57_sakura` 的 `susu@'%'`。
-- 现状：2026-12-10 加固时老板决定不收窄到容器网段：13398 已只绑 127.0.0.1，外部无法直连；收窄到 compose 网络当前网段的话，一旦 compose 网络重建换了网段，Bot 会登录失败。
+- 现状：2026-12-10 加固时协调方 embyboss 决定不收窄到容器网段：13398 已只绑 127.0.0.1，外部无法直连；收窄到 compose 网络当前网段的话，一旦 compose 网络重建换了网段，Bot 会登录失败。
 - 处理建议：如需收窄，先在 compose 里给 `embyboss_default` 固定子网（需要重建网络，即停两个服务），再 `RENAME USER`。
 
 ## media206：重建 Bot 容器后 session 丢失，群 peer 需等首条更新恢复

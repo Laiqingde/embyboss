@@ -4,7 +4,7 @@
 
 ## 2026-12-10（media206：MySQL 容器 mysql57_sakura 加固）
 
-> 老板同意后执行。状态：**已在线上完成**（20:48 改密，20:50:40 mysql healthy，20:50:52 Bot 重建）；本条目在分支 `docs/deploy-206-20261210`，未开 PR。
+> 老板同意后执行。状态：**已在线上完成**（20:48 改密，20:50:40 mysql healthy，20:50:52 Bot 重建）；本条目经 PR #14（分支 `docs/mysql-harden-20261210`）提交，待合并。
 
 ### 排查结论（只读，改动前）
 
@@ -16,8 +16,8 @@
 ### 变更
 
 - **涉及**：media206 `/home/embyboss/docker-compose.yml`（只改 `mysql` 服务）、`/home/embyboss/config.json`（只改 `db_pwd`）、新建 `/home/embyboss/.env`（600）、`mysql57_sakura` 账号、容器 `mysql57_sakura` 和 `embybot2` 重建。
-- 端口：`"13398:3306"` → `"127.0.0.1:13398:3306"`。为什么不删：保留本机/SSH 隧道管理入口（老板决定）。
-- 账号：`ALTER USER root@localhost`、`ALTER USER susu@'%'` 换成两个不同的新密码（206 上 `openssl rand` 生成 32 位，直接写入 `.env`，未回显）；`DROP USER root@'%'`。`susu` 保留 `'%'`（老板决定，见 `docs/known-issues.md`）。
+- 端口：`"13398:3306"` → `"127.0.0.1:13398:3306"`。为什么不删：保留本机/SSH 隧道管理入口（协调方 embyboss 在审阅排查结果后决定）。
+- 账号：`ALTER USER root@localhost`、`ALTER USER susu@'%'` 换成两个不同的新密码（206 上 `openssl rand` 生成 32 位，直接写入 `.env`，未回显）；`DROP USER root@'%'`。`susu` 保留 `'%'`（协调方 embyboss 在审阅排查结果后决定，理由见 `docs/known-issues.md`）。
 - compose：`MYSQL_ROOT_PASSWORD`、`MYSQL_PASSWORD` 改为 `${...}` 读 `.env`；删除 `MYSQL_ROOT_HOST: "%"`（已有数据目录时只在初始化生效，删除无副作用）；健康检查改为 `MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysqladmin ping -h localhost -uroot --silent`，不再含明文。改前确认 compose 原本没有任何 `$` 引用、目录下无 `.env`，所以新 `.env` 不会改变其他取值。
 - 重建：`docker compose up -d --no-deps mysql`，healthy 后 `docker compose up -d --no-deps --force-recreate embybot`（embybot 定义未变，需 force-recreate 才会用新配置重连）。其他 24 个容器未重启。
 
@@ -27,7 +27,7 @@
 - 新 root 密码经 socket 登录 `current_user()=root@localhost`；新 susu 密码登录并可查 `embyboss2.emby`。
 - Bot 日志：`数据库迁移完成，当前已升级到最新版本`、API 服务启动、`初始化 命令显示 done`，无数据库错误；`peer 预热失败` 警告与之前两次重建时相同（已登记）。
 - 行数与备份一致：Rcode 1956、emby 2912、emby2 44。`mysql.user` 只剩 `root@localhost`、`susu@%`、`mysql.session`、`mysql.sys`。
-- 宿主只监听 `127.0.0.1:13398`；从两台外部服务器连 media206 的 13398 均 `Connection refused`，同时对照端口 2222 能收到 SSH 握手。本机 Windows 测试无效：本机代理对任意端口都假握手（13397、45678 也显示 open），不作为证据。
+- 宿主只监听 `127.0.0.1:13398`；从两台外部服务器连 media206 的 13398 均 `Connection refused`，同时对照 SSH 端口能收到 SSH 握手。本机 Windows 测试无效：本机代理对任意端口都假握手（13397、45678 也显示 open），不作为证据。
 - 事件：mysql 重建后第一次等待 90 秒未 healthy，脚本按设计停止（Bot 未重建）；查明是启动慢（entrypoint 启动 → 切换用户约 60 秒 → ready 约 90 秒），不是认证失败，继续等待后约 2.5 分钟 healthy。Bot 不可用时间约 20:48–20:51。
 
 ### 备份与回滚
