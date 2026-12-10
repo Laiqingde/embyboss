@@ -206,3 +206,15 @@
 - 影响范围：Windows 本地开发/测试。
 - 触发条件：`requirements.txt` 中的 `uvloop~=0.17.0` 不支持 Windows；`requirements-dev.txt` 现在 `-r requirements.txt`，在 Windows 上同样会失败。
 - 处理建议：Windows 上先用去掉 `uvloop` 的副本安装运行时依赖，再装 `pytest`、`aioresponses`；或给 `uvloop` 加环境标记 `; sys_platform != "win32"`（需先确认 requirements.txt 的 UTF-16 编码改动不影响 Docker 构建）。
+
+## media206：compose 健康检查命令里有明文数据库 root 密码
+
+- 影响范围：media206 `/home/embyboss/docker-compose.yml` 中 `mysql` 服务的 `healthcheck.test`（2026-12-10 部署时发现，本次未修改）。
+- 触发条件：`mysqladmin ping` 用 `-p<密码>` 写在命令里；能读 compose 文件、执行 `docker inspect mysql57_sakura` 或看进程列表的人都能看到密码，备份目录里的 compose 副本也含有。
+- 处理建议：改成 `mysqladmin ping -h 127.0.0.1 -uroot -p"$$MYSQL_ROOT_PASSWORD" --silent`（读容器环境变量），但修改健康检查需要重建 `mysql57_sakura`（短暂停库），应单独安排窗口；改完后考虑更换该密码。
+
+## media206：重建 Bot 容器后 session 丢失，群 peer 需等首条更新恢复
+
+- 影响范围：media206 的 `embybot2`；pyrogram session 文件在容器 `/app` 下，不在挂载目录。
+- 触发条件：每次 `docker compose up -d` 重建容器。Bot 用 token 自动重新登录，但新 session 里没有群的 access_hash，启动时 `warmup_peer_cache` 记 `peer 预热失败`；在群里出现第一条更新之前，Bot 主动向该群发消息可能失败（推断，未验证）。
+- 处理建议：在 compose 里把 session 文件挂到宿主机（例如单独挂一个目录并让 Bot 在其中创建 session），需改代码里 session 的路径，单独评估。

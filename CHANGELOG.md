@@ -2,6 +2,42 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-10（生产部署：media206 的 Bot 切换到本 fork master 926110f）
+
+> 老板确认方案后执行。状态：**已上线**（2026-12-10 19:51 切换），等待老板在 Telegram 里 `/start` 冒烟；本条目和部署文档在分支 `docs/deploy-206-20261210`，待 PR 合并。
+
+### 部署
+
+- **涉及**：media206 的 `/home/embyboss/docker-compose.yml`、`/home/embyboss/config.json`、容器 `embybot2`、库 `embyboss2`
+- 为什么：线上 Bot 仍是上游 f4c2165（2026-02）的镜像 `jingwei520/sakura_embyboss:latest`，本 fork 的付费功能（P1–P7）、PR #9 等都没有上线；`auto_update` 指向上游仓库，若打开会拉上游代码覆盖本 fork 的改动。
+- 镜像：在测试服务器用仓库 `Dockerfile` 构建 `laiqingde/embyboss:926110f`（镜像 ID `sha256:36d36d8e9370…`），经本机中转传到 media206，加载后镜像 ID 与构建摘要一致，容器内 `git rev-parse HEAD` 为 926110f。为什么不在 media206 构建：它访问不了 GitHub、PyPI 官方源和 Docker Hub 官方源。
+- `docker-compose.yml`：只把 `embybot` 的 `image` 改为 `laiqingde/embyboss:926110f`。
+- `config.json`：新增 `pay` 段（`status=false`，`pid`、`key` 留空，其余为代码默认值）；`auto_update.git_repo` 改为 `Laiqingde/embyboss`，`auto_update.status` 保持 `false`。用新代码的 `Config.load_config()` 校验通过。启动时 `save_config()` 还会补齐上游新增的字段默认值（`client_filter_enabled=false`、`line_filter_*`、`partition_libs={}`、`schedall.partition_check=true`、`open.register_*` 等）。
+- 切换：`docker compose up -d --no-deps embybot`，未动 `mysql` 服务；`mysql57_sakura` 的 `StartedAt` 切换前后都是 2026-11-01，未重启。
+
+### 结论
+
+- 预演（media206 上一次性 `mysql:5.7` 容器 + `--internal` 网络 + tmpfs，导入当天 dump，新镜像挂拷贝配置且 bot token 改为无效值，只执行 `import bot.sql_helper`）：迁移 `20260315_01 → 20260315_02 → 20261209_03 → 20261210_04` 全部成功；原 5 张表（Rcode、emby、emby2、emby_favorites、request_records）行数不变、`SHOW CREATE TABLE` 前后无差异、逐行导出的 md5 前后一致；新增 `alembic_version`、`partition_codes`、`partition_grants`、`pay_order` 四张表。
+- 线上切换后日志：迁移同样升级到 `20261210_04`；调度器添加 `pay_reconcile`、`check_expired`、`partition_check`；API 服务在 8838 端口启动；`初始化 命令显示 done`（说明已登录 Telegram）；无异常堆栈，容器 `RestartCount=0`。线上库行数与备份时一致，`pay_order` 0 行。
+- 日志有一条 `peer 预热失败 (gid=<配置里的 group>): Peer id invalid` 警告：新容器没有旧 session（session 文件不在挂载目录），新 session 里还没有该群的 access_hash；按 `warmup_peer_cache` 的设计，群里有第一条更新后自动写入并恢复。在恢复之前向该群发消息可能失败（推断，未验证）。
+- 上游在 f4c2165 之后新增的 `line_report`、`client_filter` webhook 随 API 服务一起上线；它们只在网关 / nginx 主动回调时触发，`client_filter_enabled` 默认关闭，`partition_libs` 为空时分区检查直接返回。判断不会主动改变线上行为（推断，基于代码阅读）。
+- 新代码启动会按配置模型回写 `config.json`；预演时用只读挂载会因此报 `Read-only file system`，部署时必须可写挂载（现有 compose 就是可写的）。
+
+### 备份与回滚
+
+- 备份目录 media206 `/home/embyboss-backup-20261210/`（700）：`docker commit` 镜像 `embybot2-backup:20261210`、旧镜像 tag `jingwei520/sakura_embyboss:backup-20261210`、`cp -a` 的部署目录副本、旧 session 文件、`embyboss2-20261210.sql.gz`（81532 字节，`gzip -t` 通过，附 sha256）、行数记录、新镜像 save 包。部署目录里另有 `docker-compose.yml.bak-20261210`、`config.json.bak-20261210`。
+- 回滚：两个 `.bak-20261210` 复制回原名后 `docker compose up -d --no-deps embybot`；数据库不用动（旧代码不读新表）。完整命令见 `docs/deploy-206.md`。
+
+### 测试服务器（构建用，已清理）
+
+- 只用 `/root/embyboss-build-20261210` 目录和临时 builder `embyboss-tmp-20261210`（docker-container 驱动，产物直接输出 tar，不进本机镜像库）；结束后删除 builder（连同其中的基础镜像和构建缓存）、目录和 builder 拉取的 `moby/buildkit:buildx-stable-1`。与基线对比：卷相同、共享构建缓存仍为 98 条 / 4.08GB，本次新增的镜像、容器、网络、目录无残留。
+- 基线对比还显示 `pay-e2e-*` 容器、`pay-e2e-net` 网络、`/root/pay-e2e*` 文件和 `mysql:5.7`、`emby/embyserver:latest`、`python:3.10-slim` 镜像在记录基线后消失，这是同时段付费联调任务按其流程自行清理的结果（见上一条 CHANGELOG），不是本次操作删除的。
+
+### 文档
+
+- 新增 `docs/deploy-206.md`：服务器目录布局、镜像名、构建方式、升级步骤、本次备份清单和回滚命令。
+- `docs/known-issues.md` 登记：media206 的 compose 健康检查命令里有明文数据库 root 密码。
+
 ## 2026-12-10（付费功能模拟环境端到端联调）
 
 > 老板决定：没有真实商户和测试 Telegram Bot 之前，先在测试服务器上用模拟易支付网关 + 一次性 Emby 联调。状态：已提交至分支 `test/pay-mock-e2e`，等待 PR 合并；只加测试工具、脚本和文档，没有改业务代码，无迁移、无配置项变化。测试服务器上本次建的容器、网络、目录和新拉的镜像已全部删除，与基线对比无残留。
