@@ -137,6 +137,15 @@ def get_unfinished_orders(tg: int) -> List[PayOrder]:
                 .all())
 
 
+# 某用户某类已付款、尚未开通（status=paid）的订单，最早付款的在前。P6「继续开通」用。
+def get_paid_orders(tg: int, kind: str) -> List[PayOrder]:
+    with Session() as session:
+        return (session.query(PayOrder)
+                .filter(PayOrder.tg == tg, PayOrder.kind == kind, PayOrder.status == STATUS_PAID)
+                .order_by(PayOrder.paid_at, PayOrder.created_at)
+                .all())
+
+
 # 某用户创建时间晚于 created_after 的 pending 订单（即尚未超时的待支付订单），最新在前。P5 下单限流用。
 def get_active_pending_orders(tg: int, created_after: datetime) -> List[PayOrder]:
     with Session() as session:

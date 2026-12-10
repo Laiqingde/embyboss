@@ -52,6 +52,7 @@ def renew_hook():
     entitlements.install_fulfillers()
     yield
     service.unregister_fulfiller("renew")
+    service.unregister_fulfiller("register")  # P6 起 install_fulfillers 也注册 register
 
 
 def set_order(no, **values):

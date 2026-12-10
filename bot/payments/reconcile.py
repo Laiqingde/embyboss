@@ -17,7 +17,12 @@
 已付未开通的补偿重试（P5）：每轮先处理 status=paid、paid_at 超过 FULFILL_RETRY_AFTER_SECONDS 仍未 fulfilled 的订单，
 按 kind 重新调用已注册的开通钩子（钩子本身幂等）。每次重试前 fulfill_attempts + 1 并记 last_fulfill_at；
 重试间隔指数退避（2、4、8…分钟，上限 60 分钟），累计 MAX_FULFILL_ATTEMPTS 次仍失败就不再自动重试，
-记 error 并私聊用户「需人工处理」。没有注册开通钩子的 kind（如 P6 之前的 register）只记日志跳过、不计次数。
+记 error 并私聊用户「需人工处理」。没有注册开通钩子的 kind 只记日志跳过、不计次数。
+
+购买注册（P6）：register 订单要用户输入用户名/密码/安全码，不能自动建号。它的开通钩子只发提醒并返回
+service.FULFILL_AWAITING_INPUT，这里把它计为一次「提醒」（stats.fulfill_reminded），同样占用重试次数、同样退避；
+第 MAX_FULFILL_ATTEMPTS 次仍未开通就记 error、私聊用户「已转人工」（用户之后仍可从面板继续开通）。
+用户提交成功后订单变为 fulfilled，不再是补偿候选，提醒自然停止。
 
 单次运行有数量（MAX_ORDERS_PER_RUN、MAX_FULFILL_PER_RUN）和时长（MAX_RUN_SECONDS，补偿与查单共用）上限；
 单个订单出错只记日志，继续下一个。同一进程内同一时刻只跑一个实例（模块级标志，加上调度器的 max_instances=1）。
@@ -76,6 +81,7 @@ class ReconcileStats:
     fulfill_ok: int = 0
     fulfill_failed: int = 0
     fulfill_gave_up: int = 0  # 本轮达到重试上限、转人工的订单数
+    fulfill_reminded: int = 0  # 本轮提醒用户输入开通信息的订单数（P6 register）
 
 
 # 跑一轮对账。gateway/now/clock 供测试注入；返回统计。不抛异常。
@@ -134,6 +140,11 @@ def gave_up_text(order: PayOrder) -> str:
             f"已转人工处理，请联系管理员并提供订单号。")
 
 
+def _awaiting_gave_up_text(order: PayOrder) -> str:
+    from bot.payments import register_flow
+    return register_flow.gave_up_text(order)
+
+
 async def _retry_unfulfilled(now: datetime, clock, started: float, stats: ReconcileStats) -> None:
     paid_before = now - timedelta(seconds=FULFILL_RETRY_AFTER_SECONDS)
     candidates = [o for o in sql_order.get_unfulfilled_paid_orders(paid_before, MAX_FULFILL_ATTEMPTS)
@@ -153,7 +164,7 @@ async def _retry_unfulfilled(now: datetime, clock, started: float, stats: Reconc
             continue
         stats.fulfill_retried += 1
         try:
-            await fn(order)
+            result = await fn(order)
         except Exception as e:  # noqa: BLE001  单个订单失败不影响其他订单
             stats.fulfill_failed += 1
             detail = (f"out_trade_no={log_safe(no)} kind={order.kind} tg={order.tg} attempt={attempt}: "
@@ -164,6 +175,17 @@ async def _retry_unfulfilled(now: datetime, clock, started: float, stats: Reconc
                 await service.send_user_message(order.tg, gave_up_text(order), what=f"开通失败 {log_safe(no)}")
             else:
                 LOGGER.warning(f"开通补偿重试失败，订单保持 paid {detail}")
+            continue
+        if result == service.FULFILL_AWAITING_INPUT:
+            stats.fulfill_reminded += 1
+            if attempt >= MAX_FULFILL_ATTEMPTS:
+                stats.fulfill_gave_up += 1
+                LOGGER.error(f"已付款订单多次提醒仍未提交开通信息，已达上限 {MAX_FULFILL_ATTEMPTS} 次，需人工处理 "
+                             f"out_trade_no={log_safe(no)} kind={order.kind} tg={order.tg}")
+                await service.send_user_message(order.tg, _awaiting_gave_up_text(order),
+                                                what=f"开通提醒转人工 {log_safe(no)}")
+            else:
+                LOGGER.info(f"已提醒用户提交开通信息 out_trade_no={log_safe(no)} kind={order.kind} attempt={attempt}")
             continue
         stats.fulfill_ok += 1
         LOGGER.info(f"开通补偿重试完成 out_trade_no={log_safe(no)} kind={order.kind} attempt={attempt}")

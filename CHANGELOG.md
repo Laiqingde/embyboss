@@ -2,6 +2,59 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-10（P6：购买注册）
+
+> 「付费购买注册和续期」8 阶段计划的第 6 阶段：没有 Emby 账户的用户可在面板「💳 购买注册」付款开号。付款成功后按提示发送「用户名 密码 安全码」，Bot 立即删除这条消息，进入现有注册队列建号。含评审追加的两项：到账时比对 `trade_no`、补偿重试对 register 订单生效（语义为「重新提醒」）。不含管理面板和上线文档（P7）。状态：已提交至分支 `feat/pay-p6-register`，等待 PR 合并，尚未部署；`pay.status` 默认关闭，关闭时不显示按钮、对账每轮直接返回，原有开放注册、注册码、续期码行为不变。无数据库迁移。
+
+### 新增
+
+- **涉及文件**：`bot/payments/register_flow.py`（新增）、`bot/modules/panel/member_panel.py`、`bot/func_helper/fix_bottons.py`、`bot/payments/renew_flow.py`
+- 「💳 购买注册」按钮：只对还没有 Emby 账户的用户显示（开始面板 `judge_start_ikb`），`pay.status` 关闭时不显示。流程：检查注册名额（满了直接拒绝，不让付钱）→ 输入天数（显示单价和 `min_days`–`max_days`）→ 校验 → 展示金额 → 选支付宝/微信 → `start_order(kind='register')`（复用 P5 下单限流）→ 按 `payurl`/`qrcode`/`urlscheme` 发链接按钮或二维码（发送逻辑从续期抽成 `_send_payment`，续期行为不变；`payment_message` 加 `kind` 参数，默认仍是续期文案）。
+- 名额只在付款前检查：进入购买和点支付方式时各查一次（`buy_block_reason`）。为什么：业务规则要求「钱付了必须能开号」，所以付款后的建号跳过名额检查，`tem` 可能超过 `all_user`（已登记 known-issues）。
+- 「继续开通」：已付款未开通的用户再点「💳 购买注册」不会再下单，而是直接进入开通信息输入；建号失败消息里带「📝 继续开通」按钮（`payreg_input`）。都查询该 tg 名下最早付款的 `kind=register`、`status=paid` 订单（`entitlements.get_open_register_order` → `sql_order.get_paid_orders`）。
+- 回调数据 `pay_register`、`payreg_go-{days}-{pay_type}`、`payreg_input` 都避开了项目里不带锚点的 `filters.regex`（`create`、`reset`、`members` 等），有单测检查。
+- **涉及文件**：`bot/func_helper/pay_register_input.py`（新增）、`bot/payments/register_flow.py`
+- 开通信息输入：待输入状态（`pending_inputs`，内存、24 小时有效）下用户私聊的非命令文本由 `group=-1` 的处理器接收，**先删除消息**再解析；删除失败记 warning 并私聊提醒用户自己删。按空白拆成恰好三段「用户名 密码 安全码」，规则沿用现有 `create_user`（它按空白拆两段，不额外校验字符）；格式错误时不回显原文（里面有密码），保持待输入状态可直接重发；`/cancel` 退出（订单保留）。为什么待输入状态放内存：真正的状态在订单表（`paid` 即待开通），重启丢失只需用户点按钮或等补偿提醒重新进入，不值得为它加表。
+- **涉及文件**：`bot/func_helper/register_queue.py`
+- `RegisterJob` 增加 `password`（`repr=False`）和 `order_no`，原有调用方不传。付费任务：入队只受队列长度上限约束、跳过名额检查；处理时不检查、不扣除注册资格 `us`。顺序：`paid_register_precheck`（订单属于该用户、`kind=register`、仍是 `paid`；用户存在且没有 Emby 账户）→ `emby_create(password=用户自设, days=订单天数)` → `complete_paid_register` 落库。建号失败：订单保持 `paid`，私聊失败原因，重新设置待输入状态，用户直接重发即可。落库被拒或异常：删除刚建的 Emby 账户。成功：`tem_adduser()`、清除待输入状态、私聊结果（不显示密码，只显示「你刚才设置的密码」）。
+- **涉及文件**：`bot/payments/entitlements.py`
+- `complete_paid_register`：一个事务里 `SELECT ... FOR UPDATE` 锁订单 → 仍是 `paid` → 锁 emby 行 → 仍没有 `embyid` → 写 emby 行（`embyid`/`name`/`pwd`/`pwd2`、`lv='b'`、`cr=现在`、`ex=建号时算出的现在 + 订单天数`，与现有注册一致；`us` 不动）→ 订单 `paid → fulfilled` → 提交。锁顺序与续期一致（先订单后用户）。为什么这样保证「一个订单一个账户」：同一进程内注册队列已按用户去重和加锁；跨进程时两边都可能先在 Emby 建号，但只有一个能通过行锁内的状态检查落库，另一个回滚并删除自己的 Emby 账户。该 tg 已有 Emby 账户时拒绝（`has_account`），记 error 并提示转人工。
+- 开通钩子 `fulfill_register`（`install_fulfillers()` 同时注册 `renew` 和 `register`）：注册要用户输入，不能自动建号，所以钩子只私聊「付款成功，请发送 用户名 密码 安全码」（附订单号和天数）并设置待输入状态，返回 `service.FULFILL_AWAITING_INPUT`。用户已有 Emby 账户时抛 `AccountExists`（只在第一次私聊说明）。
+- **涉及文件**：`bot/payments/reconcile.py`
+- 补偿重试对 register 订单生效（评审要求 b）：钩子返回 `FULFILL_AWAITING_INPUT` 时计为一次「提醒」（`stats.fulfill_reminded`），沿用 P5 的退避（2、4、8……60 分钟）和 8 次上限；第 8 次不再发提醒，改为记 error 并私聊「已转人工」，订单保持 `paid`，用户仍可从面板继续开通。用户提交成功后订单 `fulfilled`，不再是补偿候选，提醒自然停止。为什么补偿是「提醒」而不是自动建号：建号需要用户自设的用户名和密码，系统不能代填。
+- **涉及文件**：`bot/payments/service.py`
+- 到账时比对 `trade_no`（评审要求 a）：P5 起下单时已经用 `set_order_payment` 保存网关返回的 `trade_no`，本次不需要改下单。`_mark_paid_tx` 里若回调/查单的 `trade_no` 与已存的不一致，记 warning（经 `log_safe` 转义），**不阻断到账**：金额、`pid`、签名都已校验，订单号也匹配，拒收只会让已付款的用户开不了号。任一方为空时不比对；到账时仍以回调的 `trade_no` 覆盖（P5 行为不变）。
+- **涉及文件**：`bot/func_helper/emby.py`
+- `emby_create(name, days, password=None)`：传入时用用户自设的密码，不传时仍自动生成 8 位随机密码（原有调用方不受影响，有回归测试）。密码不写日志。
+
+### 修改
+
+- **涉及文件**：`tests/test_pay_renew.py`
+- `renew_hook` fixture 结束时同时注销 `register` 钩子。为什么：P6 起 `install_fulfillers()` 也注册 `register`，原 fixture 只注销 `renew`，会让后续「没有钩子的 kind 跳过补偿」用例失败。
+
+### 密码处理结论
+
+- 不写日志：`emby_create`、注册队列、输入处理器的日志只有 tg、订单号、用户名、embyid；`RegisterJob` 和 `RegisterInput` 的 `password` 字段 `repr=False`，打印对象也不会带出。有单测抓取全部日志级别断言不含密码。
+- 不写订单表：密码只经过内存（`RegisterJob`）到 Emby 和 emby 表；`pay_order` 所有列（含 `notify_raw`，它只存网关参数）都不含密码，有单测逐列检查。
+- 不回显：格式错误提示不带原文；成功消息不显示密码。
+- emby 表 `pwd` 与现有注册一致（明文），原项目已知问题，本阶段不改（已登记 known-issues）。
+
+### 验证
+
+- 本地（Windows，uv `.venv`，Python 3.10，去掉 `uvloop` 的依赖副本）：`.venv/Scripts/python -m pytest -q` → 309 passed（原 274 + 新增 35，`tests/test_pay_register.py`）。覆盖：`emby_create` 不传密码行为不变 / 传密码时使用且不进日志；付费注册成功 → `fulfilled`、到期时间 = 现在 + 订单天数（且用订单天数而不是任务里的天数）；建号失败保持 `paid`、可直接重新提交并成功；同一订单重复提交/并发只建一个号（第二个落库被拒并删除 Emby 账户）；已有账号的 tg 被拒；密码不进日志、订单表、回显；输入消息被删除、删除失败记日志并提醒；格式错误不回显且保持待输入；`/cancel` 保留订单；名额满时下单被拒但已付订单放行建号；原开放注册（自动生成密码、`us` 不动）和注册码（扣除 `us`、无资格拒绝）路径不变；名额满时普通注册仍被拒；trade_no 不一致记 warning 且仍到账、一致或缺失不告警；register 到账提示、补偿按退避提醒（1.5 分钟提醒、2.5 分钟未到退避、3.6 分钟再提醒）、从不自动建号、上限后转人工、提交成功后不再提醒。
+- MySQL 实测：测试服务器上一次性 `mysql:5.7`（5.7.44，`REPEATABLE-READ`，数据目录 tmpfs）+ `--rm python:3.10-slim`，专用 `--internal` 网络、不映射端口，运行 `scripts/pay_mysql_register_check.py` 3 次，全部通过（落库事务里人为持锁 0.3 秒）：
+  - 同一订单 20 轮 × 4 线程用不同 embyid 同时落库：每轮恰好 1 个 `registered` + 3 个 `already`，emby 行是胜出者的 embyid，订单 `fulfilled`。
+  - 同一 tg 两笔已付注册订单 20 轮并发落库：每轮 1 个 `registered` + 1 个 `has_account`，另一笔保持 `paid`。
+  - 补偿提醒与用户提交 20 轮并发：订单 `fulfilled`，补偿不改 emby 行、不建号。
+  - 清理：测试前记录基线（镜像、容器、网络、卷、`/root` 目录、磁盘占用）；测试后删除容器 `p6rg-mysql`、网络 `p6rg-net`、专用目录（含依赖安装目录）以及本次新拉的 `mysql:5.7`、`python:3.10-slim` 镜像，与基线逐项 `diff` 无差异，无悬空镜像；依赖安装用的是 `--rm` 容器（默认网络，仅用于 `pip install --target` 到专用目录）；未触碰机器上的其他容器。
+- 未做：没有测试用 Telegram Bot、Emby 和真实易支付商户，面板交互、私聊中删除用户消息、真实 Emby 自设密码建号留到最终验收（见 known-issues 与 PR 手测步骤）。
+- 回滚方式：revert 本次提交即可；无数据库迁移、无配置项变更。已产生的 `kind=register` 已付订单回滚后会回到 P5 的「没有钩子、只记日志」状态，需人工处理。
+
+### 文档
+
+- **涉及文件**：`docs/known-issues.md`
+- 删除「购买注册付款后尚未开通」（P6 已实现）。新增：emby 表密码明文（付费注册沿用）、待输入状态只在内存且会拦截普通文本、关闭付费开关后已付未开通订单入口变少、已付款用户先通过其他途径有了账户、Emby 建号中途失败残留半成品账户、跨进程并发时 Emby 上可能短暂出现两个账户、注册人数可能超过总限制、开通信息只按空白拆分校验。更新：补偿重试上限一节加入 register 的「提醒」语义；端到端未联调一节加入 P6。
+
 ## 2026-12-10（P5：购买续期）
 
 > 「付费购买注册和续期」8 阶段计划的第 5 阶段，第一个用户可用的付费功能：用户面板「💳 购买续期」、付款后自动续期、已付未开通的补偿重试、下单限流，以及评审追加的对账查单退避。不含购买注册（P6）、管理面板和上线文档（P7）。状态：已提交至分支 `feat/pay-p5-renew`，等待 PR 合并，尚未部署；`pay.status` 默认关闭，关闭时面板不显示按钮、对账每轮直接返回，运行时行为不变。新增迁移 `20261210_04`，合并后首次启动会自动执行。

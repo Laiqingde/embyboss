@@ -30,7 +30,8 @@ from bot.sql_helper.sql_emby import sql_get_emby, sql_update_emby, Emby
 from bot.sql_helper.sql_emby2 import sql_get_emby2, sql_delete_emby2
 from io import BytesIO
 from pyromod.helpers import ikb
-from bot.payments import renew_flow, service as pay_service
+from bot.payments import entitlements as pay_entitlements, register_flow, renew_flow, service as pay_service
+from bot.func_helper.pay_register_input import awaiting_register_input, handle_register_input
 from bot.payments.base import PaymentConfigError, PaymentError, PaymentGatewayError
 from bot.payments.pricing import validate_days
 from bot.payments.qr import render_qrcode_png
@@ -675,7 +676,11 @@ async def pay_renew_go(_, call):
     except PaymentError:
         return await editMessage(call, '⚠️ 创建订单失败，请稍后再试。', buttons=back_members_ikb)
 
-    pm = renew_flow.payment_message(started)
+    await _send_payment(call, renew_flow.payment_message(started), '付费续期')
+
+
+# 发送支付消息：payurl 发链接按钮；qrcode/urlscheme 发二维码图片。续期和注册共用。
+async def _send_payment(call, pm, tag):
     if pm.url:
         ok = await editMessage(call, pm.text, buttons=ikb([[('🔗 前往支付', pm.url, 'url')]]))
         if ok is False:  # 链接按钮被 Telegram 拒绝（BUTTON_URL_INVALID）时改为直接给出链接
@@ -687,8 +692,105 @@ async def pay_renew_go(_, call):
         await bot.send_photo(call.from_user.id, photo=photo, caption=pm.text)
         await deleteMessage(call)
     except Exception as e:
-        LOGGER.error(f"【付费续期】发送支付二维码失败 tg={call.from_user.id}: {type(e).__name__}")
+        LOGGER.error(f"【{tag}】发送支付二维码失败 tg={call.from_user.id}: {type(e).__name__}")
         await editMessage(call, f'{pm.text}\n\n二维码发送失败，支付内容：`{pm.qr_content}`')
+
+
+# 💳 购买注册（P6）：检查名额 → 输入天数 → 确认金额并选支付方式 → 下单发支付链接/二维码；
+# 到账后开通钩子私聊提示，用户发送「用户名 密码 安全码」（收到即删）→ 注册队列建号 → 订单 fulfilled。
+# 已付款未开通的用户再点「💳 购买注册」或「📝 继续开通」直接进入输入，不会再下单。
+async def _open_register_order(tg):
+    return await asyncio.to_thread(pay_entitlements.get_open_register_order, tg)
+
+
+# 进入开通信息输入：设置待输入状态并提示格式。
+async def _prompt_register_input(call, order):
+    register_flow.pending_inputs.set(call.from_user.id, order.out_trade_no)
+    await editMessage(call, register_flow.input_prompt_text(order), buttons=close_it_ikb)
+
+
+@bot.on_callback_query(filters.regex(f'^{register_flow.CB_START}$') & user_in_group_on_filter)
+async def pay_register_start(_, call):
+    tg = call.from_user.id
+    pay = pay_service.pay_config()
+    if not pay.status:
+        return await callAnswer(call, '💳 付费注册暂未开放', True)
+    if await get_register_queue_manager().is_user_busy(tg):
+        return await callAnswer(call, '⚠️ 你已有注册任务正在排队或处理中，请稍后。', True)
+    order = await _open_register_order(tg)
+    if order is not None:  # 已付款未开通：直接继续开通，不受名额限制
+        await callAnswer(call, '📝 继续开通')
+        return await _prompt_register_input(call, order)
+    err = register_flow.buy_block_reason(pay, sql_get_emby(tg=tg), _open)
+    if err:
+        return await callAnswer(call, err, True)
+    await asyncio.gather(callAnswer(call, '💳 购买注册'), deleteMessage(call))
+    msg = await ask_return(call, text=register_flow.days_prompt_text(pay), button=back_members_ikb)
+    if not msg:
+        return
+    if msg.text == '/cancel':
+        return await asyncio.gather(msg.delete(), p_start(_, msg))
+    try:
+        days = validate_days(msg.text or '', pay.min_days, pay.max_days)
+    except ValueError as e:
+        return await sendMessage(msg, f'⚠️ {e}，请重新点击「💳 购买注册」。', buttons=back_members_ikb, timer=60)
+    amount = register_flow.amount_for(pay, days)
+    buttons = ikb([[('支付宝', register_flow.go_callback(days, 'alipay')),
+                    ('微信支付', register_flow.go_callback(days, 'wxpay'))],
+                   [('❌ 取消', 'closeit')]])
+    await sendMessage(msg, register_flow.confirm_text(days, amount), buttons=buttons)
+
+
+@bot.on_callback_query(filters.regex(f'^{register_flow.CB_GO_PREFIX}') & user_in_group_on_filter)
+async def pay_register_go(_, call):
+    parsed = register_flow.parse_go_callback(call.data)
+    if parsed is None:
+        return await callAnswer(call, '⚠️ 无效的操作', True)
+    days, pay_type = parsed
+    tg = call.from_user.id
+    order = await _open_register_order(tg)
+    if order is not None:
+        await callAnswer(call, '📝 你有已付款未开通的注册订单')
+        return await _prompt_register_input(call, order)
+    # 付款前最后一次检查名额（付款后不再检查）
+    err = register_flow.buy_block_reason(pay_service.pay_config(), sql_get_emby(tg=tg), _open)
+    if err:
+        return await callAnswer(call, err, True)
+    await callAnswer(call, '⏳ 正在创建订单…')
+    try:
+        started = await pay_service.start_order(tg, 'register', days, pay_type, clientip=renew_flow.PAY_CLIENT_IP)
+    except pay_service.OrderLimitError as e:
+        return await editMessage(call, f'⚠️ {e}', buttons=back_members_ikb)
+    except ValueError as e:
+        return await editMessage(call, f'⚠️ {e}', buttons=back_members_ikb)
+    except PaymentConfigError as e:
+        LOGGER.warning(f"【付费注册】下单失败（配置）tg={tg}: {type(e).__name__}")
+        return await editMessage(call, '💳 付费注册暂不可用，请联系管理员。', buttons=back_members_ikb)
+    except PaymentGatewayError:
+        return await editMessage(call, '⚠️ 支付网关暂时不可用，请稍后再试。', buttons=back_members_ikb)
+    except PaymentError:
+        return await editMessage(call, '⚠️ 创建订单失败，请稍后再试。', buttons=back_members_ikb)
+    await _send_payment(call, renew_flow.payment_message(started, kind='register'), '付费注册')
+
+
+@bot.on_callback_query(filters.regex(f'^{register_flow.CB_INPUT}$'))
+async def pay_register_continue(_, call):
+    tg = call.from_user.id
+    if await get_register_queue_manager().is_user_busy(tg):
+        return await callAnswer(call, '⚠️ 你已有注册任务正在排队或处理中，请稍后。', True)
+    order = await _open_register_order(tg)
+    if order is None:
+        return await callAnswer(call, '没有待开通的已付款注册订单', True)
+    await callAnswer(call, '📝 继续开通')
+    await _prompt_register_input(call, order)
+
+
+# 待输入状态下用户发来的文本：先删除消息，再解析「用户名 密码 安全码」并提交注册队列（逻辑在 pay_register_input，便于单测）。
+# group=-1 先于其他处理器执行；处理完停止传播，避免其他处理器再看到含密码的文本。
+@bot.on_message(filters.private & filters.text & filters.create(awaiting_register_input), group=-1)
+async def pay_register_input(_, msg):
+    await handle_register_input(msg)
+    msg.stop_propagation()
 
 
 @bot.on_callback_query(filters.regex('storeall'))
