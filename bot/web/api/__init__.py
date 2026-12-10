@@ -13,11 +13,14 @@ from .webhook.client_filter import router as client_filter_router
 from .webhook.line_report import router as line_report_router
 from .user_info import route as user_info_route
 from .login import router as login_router
+from .pay import route as pay_notify_route
 from bot import bot_token, LOGGER
 
 emby_api_route = APIRouter(prefix="/emby", tags=["对接Emby的接口"])
 user_api_route = APIRouter(prefix="/user", tags=["对接用户信息的接口"])
 auth_api_route = APIRouter(prefix="/auth", tags=["用户认证接口"])
+# 支付回调：网关拿不到 bot token，不挂 verify_token，安全依赖验签等校验（见 pay.py）
+pay_api_route = APIRouter(prefix="/pay", tags=["支付回调接口"])
 
 async def verify_token(request: Request):
     """验证API请求的token"""
@@ -63,4 +66,6 @@ auth_api_route.include_router(
     login_router,
     dependencies=[Depends(verify_token)]
 )
-
+pay_api_route.include_router(
+    pay_notify_route,
+)

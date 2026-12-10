@@ -412,3 +412,24 @@ def test_render_qrcode_png():
 def test_render_qrcode_png_rejects_empty():
     with pytest.raises(ValueError):
         render_qrcode_png("")
+
+
+# ---------- 重定向（P3 安全追加）----------
+
+@pytest.mark.parametrize("status", [301, 302, 307])
+def test_redirect_not_followed(gw, logs, status):
+    # 不跟随重定向：3xx 直接按失败处理，带 key 的查单请求不会被转发到其他主机
+    with aioresponses() as m:
+        m.get(QUERY_RE, status=status, headers={"Location": "https://evil.example.com/steal"})
+        m.get("https://evil.example.com/steal", payload=_query_payload())
+        with pytest.raises(PaymentGatewayError):
+            run(gw.query_order(OTN))
+        calls = [(k, v) for k, v in m.requests.items()]
+    assert all("evil.example.com" not in str(url) for (_, url), _ in calls)
+    assert all(c.kwargs.get("allow_redirects") is False for _, reqs in calls for c in reqs)
+    with aioresponses() as m:
+        m.post(CREATE_URL, status=status, headers={"Location": "https://evil.example.com/steal"})
+        with pytest.raises(PaymentGatewayError):
+            _create(gw)
+        assert next(iter(m.requests.values()))[0].kwargs.get("allow_redirects") is False
+    assert_no_key(logs)
