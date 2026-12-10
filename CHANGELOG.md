@@ -2,6 +2,40 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-10（付费功能模拟环境端到端联调）
+
+> 老板决定：没有真实商户和测试 Telegram Bot 之前，先在测试服务器上用模拟易支付网关 + 一次性 Emby 联调。状态：已提交至分支 `test/pay-mock-e2e`，等待 PR 合并；只加测试工具、脚本和文档，没有改业务代码，无迁移、无配置项变化。测试服务器上本次建的容器、网络、目录和新拉的镜像已全部删除，与基线对比无残留。
+
+### 新增
+
+- **涉及文件**：`scripts/mock_epay/app.py`、`scripts/mock_epay/requirements.txt`（新增）
+- 模拟易支付 V1 网关（FastAPI）：`mapi.php` 下单（验签，返回 `payurl` / `qrcode` / `urlscheme` 可切换）、`api.php?act=order` 查单（可配置是否返回 `pid`、返回错误 `pid`）、测试接口 `/_mock/pay`（标记已付并按协议 GET + MD5 签名回调，可选回调丢失、重复、改金额重签、改金额不重签、错误签名、错误 pid、延迟）。为什么签名独立实现：import 被测代码的 `sign()` 会让两边同错时测试仍通过；独立实现才能交叉验证。
+- **涉及文件**：`scripts/pay_e2e.py`、`scripts/pay_e2e/fake_telegram.py`、`scripts/pay_e2e/emby_init.py`、`scripts/pay_e2e/run.sh`（新增）
+- 端到端驱动：按 `main.py` 的顺序导入真实 Bot 代码，内置 FastAPI 真实监听在专用 docker 网络内，回调走真实 `/pay/notify`，对账用真实 `reconcile_once` 和 APScheduler 里的 `pay_reconcile` 任务；只有 Telegram 换成替身客户端（替换 Pyrogram Client 实例上的发送/编辑/删除/应答/`ask`，处理器收到真实的 Pyrogram 对象）。为什么不用纯单测替身：要验证 Pyrogram `Message.delete()` / `edit()` / `chat.ask()` 到客户端方法这一段、真实 MySQL 行锁和真实 Emby 接口。预留 `E2E_TELEGRAM=real`（`run.sh realbot`）接真实测试 Bot，未实测。
+- Emby 用官方镜像一次性容器，`emby_init.py` 调启动向导 API 建管理员和 API key，无需手工；所以没有改用 Emby API 模拟服务。
+- `run.sh`：基线记录、起环境（MySQL 数据放 tmpfs、不映射端口、不 `docker build`、密钥随机生成在服务器目录里）、跑场景、启动导入检查、清理、与基线对比。
+- **涉及文件**：`tests/test_mock_epay_sign.py`（新增）：模拟网关签名与 `epay_gateway.sign` / `verify` 交叉验证（3 组参数，含空值、`None`、中文和特殊字符）。
+
+### 修改
+
+- **涉及文件**：`scripts/startup_import_check.py`
+- 加上 PR #9 的检查：`pay_settings_panel` / `pay_settings_toggle` / `pay_settings_set` 的过滤器树里直接含 `owner_on_filter`，`pay_settings_owner_only` 已注册且含 `~owner_on_filter`。为什么遍历过滤器树：只看处理器名字无法发现过滤器被改回 `admins_on_filter`。
+
+### 联调结论（测试服务器，2026-12-10）
+
+- 环境：`mysql:5.7`（tmpfs）、`emby/embyserver:latest`（实测 4.10.3.0）、`python:3.10-slim` 装 `requirements.txt` 跑 Bot 和模拟网关，专用网络 `pay-e2e-net`，无端口映射。
+- `scripts/pay_e2e.py` 18 个场景 + 消息不含 key 检查共 19 项全部 PASS（完整运行两次都全部通过，第二次加入了 S06 的并发子场景）：S01–S03 三种支付返回的购买续期（过期账户解封、未过期顺延、通知各 1 次、管理员查单显示 pid 与配置一致）；S04 购买注册（名额满拒绝、输入消息被删除、确认只回显用户名、Emby 真实建号、自设密码登录 200、错误密码 401、`emby.pwd` 为空）；S05 回调丢失由调度器对账补单；S06 重复及并发回调只处理一次；S07 金额篡改（重签 → 金额不符 400，不重签 → 验签失败 400），之后对账按正确金额补单；S08 签名错误 400；S09 回调 pid 不符 400、查单 pid 不符对账不改订单；S10 查单不返回 pid；S11/S12 过期后才付款（对账 / 延迟回调）expired → paid；S13 取消订单及取消后仍付款；S14 Emby 不可用时订单保持 paid，恢复后补偿第 2 次成功；S15–S17 开放注册、注册码、续期码回归；S18 签名交叉验证。
+- `KEY_SCAN`：Bot 文件日志和进程输出里都没有商户 key。
+- 查单不返回 `pid` 的预演（S10）：已付但回调丢失的订单对账每轮记「查单返回 pid 与配置不符」并停在 pending，不会自动补单；此时用户点取消返回「无法确认支付状态」；回调本身不依赖查单的 pid，送达即到账。与 known-issues 的推断一致，真实网关仍需确认是否返回 `pid`。
+- 启动导入检查（PR #9 合并后的 master）：`IMPORT_CHECK_RESULT OK`，194 个处理器，P7 处理器无缺失，`owner_only_filters_ok: true`；把 `pay_admin_panel.py` 换回 PR #9 之前的版本时输出 FAIL（反向验证新检查有效）。
+- `pytest`（Bot 容器内 Linux，`requirements-dev.txt`）：414 个全部通过。
+- 没有发现业务代码问题。观察到原项目代码在 Emby 没有媒体库时每次建号记两条 ERROR 日志（误报，已登记 known-issues）。
+- 证据局限：Telegram 是替身，处理器函数被直接调用，没有经过 Pyrogram 过滤器路由和 Telegram 服务器；网关是 HTTP 的模拟实现，回调地址在网关侧改写（模拟反向代理 TLS 终止）；过期和补偿退避用 `reconcile_once(now=未来时间)` 模拟。
+
+### 部署（测试服务器，已清理）
+
+- 只用 `/root/pay-e2e` 目录、`pay-e2e-net` 网络和 `pay-e2e-*` 容器；开始前记录基线，结束后删除容器（含匿名卷）、网络、目录和本次新拉的 `mysql:5.7`、`emby/embyserver:latest`、`python:3.10-slim`（以及原型阶段临时拉的 `curlimages/curl:8.10.1`），`run.sh verify` 输出 `VERIFY PASS`，构建缓存数量与基线相同（未 `docker build`）。其他项目的容器未操作。
+
 ## 2026-12-10（支付设置只允许 owner 操作）
 
 > 老板决定：改单价和开关付费只限 owner。状态：已提交至分支 `feat/pay-owner-only-settings`，等待 PR 合并，尚未部署。无数据库迁移、无配置项变化。
