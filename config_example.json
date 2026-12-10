@@ -111,8 +111,8 @@
     "price": 1
   },
   "auto_update": {
-    "status": true,
-    "git_repo": "berry8838/Sakura_embyboss",
+    "status": false,
+    "git_repo": "Laiqingde/embyboss",
     "commit_sha": null
   },
   "red_envelope": {
