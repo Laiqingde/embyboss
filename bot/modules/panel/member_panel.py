@@ -712,7 +712,7 @@ async def _send_payment(call, pm, tag, out_trade_no):
     if pm.url:
         ok = await editMessage(call, pm.text, buttons=ikb([[('🔗 前往支付', pm.url, 'url')], cancel_row]))
         if ok is False:  # 链接按钮被 Telegram 拒绝（BUTTON_URL_INVALID）时改为直接给出链接
-            await editMessage(call, f'{pm.text}\n\n支付链接：{pm.url}', buttons=ikb([cancel_row]))
+            await editMessage(call, f'{pm.text}\n\n支付链接：`{pm.url}`', buttons=ikb([cancel_row]))
         return
     await editMessage(call, f'{pm.text}\n\n二维码发送失败，支付内容：`{pm.qr_content}`', buttons=ikb([cancel_row]))
 

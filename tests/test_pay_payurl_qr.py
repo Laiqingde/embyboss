@@ -123,7 +123,7 @@ def test_send_payurl_render_fails_and_button_rejected_gives_plain_link():
     pm = renew_flow.payment_message(_started())
     _run(_send_payment_fn(fake, edits, deletes, edit_result=False, render=broken), pm)
     assert not fake.photos and len(edits) == 2
-    assert PAYURL in edits[1][0] and edits[1][1] == [CANCEL_ROW]
+    assert f"`{PAYURL}`" in edits[1][0] and edits[1][1] == [CANCEL_ROW]
 
 
 def test_send_qrcode_kind_unchanged():
