@@ -2,6 +2,46 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-10（media206：Bot 升级到 7e252c4，payurl 也发二维码上线）
+
+> 老板同意后执行。状态：**已上线**（21:28:36 切换）；本条目在分支 `docs/deploy-206-7e252c4`，待 PR 合并。
+
+### 部署
+
+- **涉及**：media206 的 `/home/embyboss/docker-compose.yml`（仅 `embybot` 的 `image` 一行）、容器 `embybot2`；`docs/deploy-206.md`。
+- 为什么：上线 PR #13、#15（大力支付返回 payurl 时也发二维码，二维码只在 `BadRequest` 时换方式重发）。
+- 范围核对：`git diff 926110f 7e252c4` 只涉及 `bot/modules/panel/member_panel.py`、`bot/payments/renew_flow.py` 两个业务文件及测试、脚本、文档；无 Alembic 迁移、无 `requirements.txt`/`Dockerfile` 变化、无新配置项。因此本次没有做数据库备份和迁移预演，也没有读取或修改 `config.json`。
+- 镜像：测试服务器临时 builder 构建 `laiqingde/embyboss:7e252c4`，构建日志 `exporting config sha256:43fece85…`；tar.gz sha256 `dcab3c5e…30716` 在测试服务器和 media206 两端一致；`docker load` 后镜像 ID 等于构建摘要；容器内 `git rev-parse HEAD` 为 7e252c4。save 包存于 media206 `/home/embyboss-backup-20261210/embyboss-7e252c4.tar.gz`（600）。
+- 时机：切换前查 `pay_order`，`pending` 为 0（最近一单 21:17 创建，已 `expired`）。
+- 切换：`cp -a docker-compose.yml docker-compose.yml.bak-7e252c4-20261210-212809`（与原文件 `cmp` 一致）；`sed` 只改 `image: laiqingde/embyboss:926110f` → `7e252c4`，`diff` 只有这一行；`docker compose config -q` 通过；`docker compose up -d --no-deps embybot`。`ports` 仍为 `127.0.0.1:8838:8838`。未动 `mysql` 服务、宝塔 nginx。
+
+### 验证
+
+- 容器 `embybot2`：镜像 `laiqingde/embyboss:7e252c4`、`running`、`RestartCount=0`；`mysql57_sakura` 的 `StartedAt` 切换前后都是 `2026-12-10T12:48:07Z`，未重启。
+- 启动日志：Alembic 正常（无新迁移）；`Added a job: pay_reconcile with interval trigger ... 'seconds': 120`；`Uvicorn running on http://0.0.0.0:8838`、`Application startup complete`；`————初始化 命令显示 done————`。无 ERROR、无堆栈。
+- `curl -s http://127.0.0.1:8838/pay/notify` 返回 400（支付开关打开、验签失败），日志对应一条 `支付回调被拒：验签失败 out_trade_no=''`，即这次 curl 本身。宿主只在 `127.0.0.1:8838` 监听。
+- 日志另有一条 `peer 预热失败 (gid=<配置里的 group>): Peer id invalid` 警告，与 `docs/known-issues.md` 已登记的「重建 Bot 容器后 session 丢失」一致，群里有第一条更新后恢复。
+- 未在 Telegram 里实际下单验证二维码发送（需要真实用户下单）。
+
+### 回滚
+
+```bash
+ssh media206
+cd /home/embyboss
+cp -a docker-compose.yml.bak-7e252c4-20261210-212809 docker-compose.yml   # image 回到 926110f
+docker compose up -d --no-deps embybot
+```
+
+数据库与 `config.json` 不用动（本次无迁移、无配置变化）。`laiqingde/embyboss:926110f` 镜像仍在 media206 上。
+
+### 踩坑
+
+- 第一次远程执行切换脚本时，`docker exec -i mysql57_sakura ...` 读走了 `ssh media206 'bash -s' <<EOF` 剩余的 stdin，后续 `sed`、`up` 都没执行（此前另一次因引号转义报错在备份后停止）；两次都只生成/保留了备份文件，compose 未改动，核对后重跑。已写入 `docs/deploy-206.md`。
+
+### 测试服务器（构建用，已清理）
+
+- 只用 `/root/embyboss-build-7e252c4` 和临时 builder `embyboss-tmp-7e252c4`；结束后删除 builder、目录和 builder 拉取的 `moby/buildkit:buildx-stable-1`（构建前该镜像不存在），核对无残留。
+
 ## 2026-12-10（media206：MySQL 容器 mysql57_sakura 加固）
 
 > 老板同意后执行。状态：**已在线上完成**（20:48 改密，20:50:40 mysql healthy，20:50:52 Bot 重建）；本条目经 PR #14（分支 `docs/mysql-harden-20261210`）提交，待合并。
