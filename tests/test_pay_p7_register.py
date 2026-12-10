@@ -316,3 +316,48 @@ def test_paid_register_stores_no_password_and_rebind_ok(env, db):
                            lv=e.lv, cr=e.cr, ex=e.ex, iv=e.iv)
     moved = get_user(TG + 1)
     assert moved.embyid == "EID1" and moved.pwd is None
+
+
+# ---------- 待输入处理器出错时也停止传播 ----------
+
+def _member_panel_input_handler(handle, logger):
+    """member_panel.py 整体导入要真实 Pyrogram Client 和数据库；这里用 ast 只取出真实的 pay_register_input 函数体
+    （去掉装饰器），在注入了桩 handle_register_input / LOGGER 的命名空间里编译执行。"""
+    import ast
+    tree = ast.parse((ROOT / "bot/modules/panel/member_panel.py").read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "pay_register_input")
+    fn.decorator_list = []
+    ns = {"handle_register_input": handle, "LOGGER": logger}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "member_panel.py", "exec"), ns)
+    return ns["pay_register_input"]
+
+
+class _Stopped(Exception):
+    pass
+
+
+class _PropagationMsg:
+    text = f"alice {SECRET} 1234"
+
+    def __init__(self):
+        self.stopped = False
+
+    def stop_propagation(self):  # 真实实现抛 pyrogram.StopPropagation
+        self.stopped = True
+        raise _Stopped
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_register_input_handler_always_stops_propagation(fail, caplog):
+    async def handle(msg):
+        if fail:
+            raise RuntimeError(f"boom {msg.text}")
+
+    handler = _member_panel_input_handler(handle, logging.getLogger("bot-test"))
+    msg = _PropagationMsg()
+    with caplog.at_level(logging.ERROR, logger="bot-test"), pytest.raises(_Stopped):
+        run(handler(None, msg))
+    assert msg.stopped  # 出错也不会把含密码的消息传给后面的处理器
+    if fail:
+        assert any("RuntimeError" in r.getMessage() for r in caplog.records)
+    assert SECRET not in caplog.text  # 日志只有异常类型名

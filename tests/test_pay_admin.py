@@ -270,11 +270,31 @@ def panel(monkeypatch, filters_mod, pay):
     return module, rec, filters_mod, sent
 
 
-def test_every_pay_admin_handler_requires_admin_filter(panel):
+OWNER_ONLY_HANDLERS = {"pay_settings_panel", "pay_settings_toggle", "pay_settings_set"}
+ADMIN_HANDLERS = {"pay_attention_panel", "pay_attention_cmd", "pay_find_order", "pay_order_cmd",
+                  "pay_gateway_query", "pay_retry_fulfill", "pay_settings_owner_only"}
+
+
+def test_pay_admin_handler_filters_split_owner_and_admin(panel):
+    """修改支付设置的处理器只挂 owner_on_filter；查单类和非 owner 提示处理器挂 admins_on_filter。"""
     _, rec, filters_mod, _ = panel
-    assert len(rec.handlers) >= 9
+    names = {fn.__name__ for _, _, fn in rec.handlers}
+    assert names == OWNER_ONLY_HANDLERS | ADMIN_HANDLERS
     for kind, flt, fn in rec.handlers:
-        assert _contains(flt, filters_mod.admins_on_filter), fn.__name__
+        if fn.__name__ in OWNER_ONLY_HANDLERS:
+            assert _contains(flt, filters_mod.owner_on_filter), fn.__name__
+            assert not _contains(flt, filters_mod.admins_on_filter), fn.__name__
+        else:
+            assert _contains(flt, filters_mod.admins_on_filter), fn.__name__
+
+
+def test_owner_filter_only_allows_owner(filters_mod):
+    flt = filters_mod.owner_on_filter
+    assert run(flt(None, _update(OWNER)))
+    assert not run(flt(None, _update(ADMIN)))
+    assert not run(flt(None, _update(STRANGER)))
+    group_chat = types.SimpleNamespace(from_user=None, sender_chat=types.SimpleNamespace(id=-100123))
+    assert not run(flt(None, group_chat))  # 以授权群身份发言不算 owner
 
 
 def _callback(uid, data):
@@ -282,23 +302,81 @@ def _callback(uid, data):
     return CallbackQuery(client=None, id="1", from_user=User(id=uid), chat_instance="c", data=data)
 
 
-def test_pay_admin_handler_filter_rejects_stranger(panel):
+def _message(uid, text):
+    from pyrogram.types import Chat, Message, User
+    from pyrogram.enums import ChatType
+    return Message(id=1, from_user=User(id=uid), chat=Chat(id=uid, type=ChatType.PRIVATE), text=text)
+
+
+def _hits(rec, kind, uid, update):
+    """返回 (处理函数名) 列表：真实过滤器树在该用户 + 该更新上命中的处理器。"""
+    client = types.SimpleNamespace(me=types.SimpleNamespace(username="testbot"))  # filters.command 要读 bot 用户名
+    return [fn.__name__ for k, flt, fn in rec.handlers if k == kind and run(flt(client, update))]
+
+
+OWNER_ONLY_DATA = ["pyadm_panel", "pyadm_toggle", "pyadm_set-unit_price", "pyadm_set-min_days",
+                   "pyadm_set-max_days", "pyadm_set-order_expire_minutes"]
+
+
+@pytest.mark.parametrize("data", OWNER_ONLY_DATA)
+def test_settings_callbacks_owner_hits_admin_gets_tip(panel, data):
     _, rec, _, _ = panel
-    callbacks = [flt for kind, flt, _ in rec.handlers if kind == "callback"]
-    for data in ("pyadm_panel", "pyadm_toggle", "pyadm_set-unit_price", "pyadm_retry-20261210abc"):
-        stranger = [run(f(None, _callback(STRANGER, data))) for f in callbacks]
-        admin_hits = [run(f(None, _callback(ADMIN, data))) for f in callbacks]
-        owner_hits = [run(f(None, _callback(OWNER, data))) for f in callbacks]
-        assert not any(stranger), data           # 陌生人任何回调都不放行
-        assert sum(admin_hits) == 1, data        # 管理员恰好命中一个处理器
-        assert sum(owner_hits) == 1, data
+    owner_hits = _hits(rec, "callback", OWNER, _callback(OWNER, data))
+    admin_hits = _hits(rec, "callback", ADMIN, _callback(ADMIN, data))
+    stranger_hits = _hits(rec, "callback", STRANGER, _callback(STRANGER, data))
+    assert len(owner_hits) == 1 and owner_hits[0] in OWNER_ONLY_HANDLERS, owner_hits
+    assert admin_hits == ["pay_settings_owner_only"], admin_hits  # 普通 admin 只命中提示处理器
+    assert stranger_hits == [], stranger_hits
+
+
+@pytest.mark.parametrize("data,handler", [("pyadm_attn", "pay_attention_panel"), ("pyadm_find", "pay_find_order"),
+                                          ("pyadm_q-20261210abc", "pay_gateway_query"),
+                                          ("pyadm_retry-20261210abc", "pay_retry_fulfill")])
+def test_order_callbacks_still_open_to_admins(panel, data, handler):
+    _, rec, _, _ = panel
+    for uid in (OWNER, ADMIN):
+        assert _hits(rec, "callback", uid, _callback(uid, data)) == [handler], (uid, data)
+    assert _hits(rec, "callback", STRANGER, _callback(STRANGER, data)) == []
+
+
+@pytest.mark.parametrize("text,handler", [("/pay_order 20261210abc", "pay_order_cmd"),
+                                          ("/pay_orders", "pay_attention_cmd")])
+def test_order_commands_still_open_to_admins(panel, text, handler):
+    _, rec, _, _ = panel
+    for uid in (OWNER, ADMIN):
+        assert _hits(rec, "message", uid, _message(uid, text)) == [handler], (uid, text)
+    assert _hits(rec, "message", STRANGER, _message(STRANGER, text)) == []
+
+
+def test_owner_only_tip_answers_without_error(panel):
+    module, _, _, sent = panel
+    call = types.SimpleNamespace(from_user=types.SimpleNamespace(id=ADMIN), data="pyadm_toggle")
+    run(module.pay_settings_owner_only(None, call))
+    assert sent == [((call, "⛔ 仅 owner 可修改支付设置", True), {})]
+
+
+def test_retry_fulfill_log_has_order_no(panel, monkeypatch, caplog):
+    module, _, _, _ = panel
+
+    async def fake_retry(no):
+        return True, "ok"
+
+    async def fake_reply(no):
+        return "detail", None
+
+    monkeypatch.setattr(module.pay_admin, "retry_fulfill", fake_retry)
+    monkeypatch.setattr(module, "_order_reply", fake_reply)
+    call = types.SimpleNamespace(from_user=types.SimpleNamespace(id=ADMIN), data="pyadm_retry-20261210abc")
+    with caplog.at_level(logging.INFO, logger="bot-test"):
+        run(module.pay_retry_fulfill(None, call))
+    assert any("重试开通" in r.getMessage() and "'20261210abc'" in r.getMessage() for r in caplog.records)
 
 
 def test_panel_toggle_refuses_and_does_not_leak_key(panel, monkeypatch):
     module, _, _, sent = panel
     pay = make_pay(status=False, notify_domain=None)
     monkeypatch.setattr(bot, "pay", pay, raising=False)
-    call = types.SimpleNamespace(from_user=types.SimpleNamespace(id=ADMIN), data="pyadm_toggle")
+    call = types.SimpleNamespace(from_user=types.SimpleNamespace(id=OWNER), data="pyadm_toggle")
     run(module.pay_settings_toggle(None, call))
     assert pay.status is False
     flat = json.dumps([str(x) for x in sent], ensure_ascii=False)

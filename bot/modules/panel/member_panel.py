@@ -820,11 +820,16 @@ async def pay_register_redo(_, call):
 
 
 # 待输入状态下用户发来的文本：先删除消息，再解析「用户名 密码 安全码」并回显用户名等待确认（逻辑在 pay_register_input，便于单测）。
-# group=-1 先于其他处理器执行；处理完停止传播，避免其他处理器再看到含密码的文本。
+# group=-1 先于其他处理器执行；无论处理是否出错都停止传播，避免其他处理器再看到含密码的文本。
+# 出错只记异常类型名：异常信息可能带上用户输入。
 @bot.on_message(filters.private & filters.text & filters.create(awaiting_register_input), group=-1)
 async def pay_register_input(_, msg):
-    await handle_register_input(msg)
-    msg.stop_propagation()
+    try:
+        await handle_register_input(msg)
+    except Exception as e:  # noqa: BLE001
+        LOGGER.error(f"【付费注册】处理开通信息输入出错: {type(e).__name__}")
+    finally:
+        msg.stop_propagation()
 
 
 @bot.on_callback_query(filters.regex('storeall'))

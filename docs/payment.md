@@ -160,9 +160,16 @@ c.set_main_option('sqlalchemy.url', DATABASE_URL); command.downgrade(c, '2026120
 
 ## 6. 管理员操作
 
-以下入口只对 owner 和 admins 开放（与 `/config` 等管理功能使用同一个权限过滤器 `admins_on_filter`）。
+权限分两档（2026-12-10 起）：
 
-**支付设置**：`/config` →「💳 支付设置」，显示开关、单价、天数范围、订单有效期，以及 `gateway_url`、`pid`、`key`、`notify_domain`、`api.status` 是否已配置（key 只显示「已配置 / 未配置」）。
+| 操作 | 谁能用 | 过滤器 |
+| --- | --- | --- |
+| 进入「💳 支付设置」面板、付费总开关、单价、最少/最多天数、订单有效分钟 | 只有 owner（config.json 的 `owner`） | `owner_on_filter` |
+| 查单（`/pay_order`、`/pay_orders`、面板查单）、向网关查单、重试开通 | owner 和 admins | `admins_on_filter` |
+
+改价格和开关付费直接影响收费，只限 owner；查单和重试开通是不改价格的运维操作，所有管理员可用。非 owner 管理员在 `/config` 里点「💳 支付设置」（或旧消息上的开关、设置按钮）只会弹出「⛔ 仅 owner 可修改支付设置」提示，不报错、不改任何配置；他们用 `/pay_orders`、`/pay_order 订单号` 查单，查单结果上的「向网关查单」「重试开通」按钮照常可用（「返回支付设置」按钮对他们同样只弹提示）。
+
+**支付设置**（仅 owner）：`/config` →「💳 支付设置」，显示开关、单价、天数范围、订单有效期，以及 `gateway_url`、`pid`、`key`、`notify_domain`、`api.status` 是否已配置（key 只显示「已配置 / 未配置」）。
 
 - 「付费总开关」：打开前检查 `gateway_url`（必须 HTTPS）、`pid`、`key`、`notify_domain` 都已配置且 `api.status` 已开启，缺任何一项拒绝并列出缺什么。关闭不做检查。
 - 「单价 / 最少天数 / 最多天数 / 订单有效分钟」：按提示发送新值，校验通过后写回 config.json；校验规则与启动时一致（单价最多 2 位小数且 > 0，最少天数 >= 1 且不大于最多天数）。

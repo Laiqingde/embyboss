@@ -1,6 +1,8 @@
 """
 付费功能管理（P7）：/config 面板里的「💳 支付设置」、管理员查单 /pay_order、需人工处理订单 /pay_orders。
-全部处理器都挂 admins_on_filter（owner、admins，与 /config 等现有管理功能相同）。逻辑在 bot/payments/admin.py。
+权限划分：进入支付设置面板和修改配置（开关、单价、天数范围、订单有效期）只允许 owner（owner_on_filter），
+非 owner 管理员点这些按钮只收到「仅 owner 可修改支付设置」提示；查单、需人工处理订单、向网关查单、重试开通
+是运维操作，仍挂 admins_on_filter（owner、admins）。逻辑在 bot/payments/admin.py。
 回调数据统一用 pyadm_ 前缀并以 ^ 锚定，避开项目里不带锚点的 filters.regex（如 'set_renew'、'create'）。
 """
 import asyncio
@@ -9,10 +11,11 @@ from pyrogram import filters
 from pyromod.helpers import ikb
 
 from bot import bot, prefixes, save_config, api, LOGGER
-from bot.func_helper.filters import admins_on_filter
+from bot.func_helper.filters import admins_on_filter, owner_on_filter
 from bot.func_helper.msg_utils import callAnswer, editMessage, callListen, sendMessage, deleteMessage
 from bot.payments import admin as pay_admin
 from bot.payments import service as pay_service
+from bot.payments.base import log_safe
 from bot.sql_helper import sql_order
 
 CB_PANEL = "pyadm_panel"
@@ -24,6 +27,9 @@ CB_QUERY_PREFIX = "pyadm_q-"
 CB_RETRY_PREFIX = "pyadm_retry-"
 
 _FIELD_RE = "|".join(pay_admin.SETTING_FIELDS)
+# 只允许 owner 的回调：进入设置面板、开关、改单价/天数/有效期
+OWNER_ONLY_RE = f'^({CB_PANEL}|{CB_TOGGLE}|{CB_SET_PREFIX}({_FIELD_RE}))$'
+OWNER_ONLY_TIP = '⛔ 仅 owner 可修改支付设置'
 
 
 def panel_ikb():
@@ -55,25 +61,25 @@ async def _show_panel(call, note: str = ""):
     await editMessage(call, text, buttons=panel_ikb())
 
 
-@bot.on_callback_query(filters.regex(f'^{CB_PANEL}$') & admins_on_filter)
+@bot.on_callback_query(filters.regex(f'^{CB_PANEL}$') & owner_on_filter)
 async def pay_settings_panel(_, call):
     await callAnswer(call, '💳 支付设置')
     await _show_panel(call)
 
 
-@bot.on_callback_query(filters.regex(f'^{CB_TOGGLE}$') & admins_on_filter)
+@bot.on_callback_query(filters.regex(f'^{CB_TOGGLE}$') & owner_on_filter)
 async def pay_settings_toggle(_, call):
     try:
         ok, message = pay_admin.toggle_status(pay_service.pay_config(), api, save_config)
     except Exception as e:  # noqa: BLE001  保存失败已回滚内存值
         LOGGER.error(f"【支付设置】保存开关失败: {type(e).__name__}")
         return await callAnswer(call, '❌ 保存配置失败，请查看日志', True)
-    LOGGER.info(f"【支付设置】管理员 {call.from_user.id} 切换付费开关 ok={ok}")
+    LOGGER.info(f"【支付设置】owner {call.from_user.id} 切换付费开关 ok={ok}")
     await callAnswer(call, message[:200], True)
     await _show_panel(call, "" if ok else message)
 
 
-@bot.on_callback_query(filters.regex(f'^{CB_SET_PREFIX}({_FIELD_RE})$') & admins_on_filter)
+@bot.on_callback_query(filters.regex(f'^{CB_SET_PREFIX}({_FIELD_RE})$') & owner_on_filter)
 async def pay_settings_set(_, call):
     field = call.data[len(CB_SET_PREFIX):]
     name = pay_admin.SETTING_FIELDS[field]
@@ -97,8 +103,14 @@ async def pay_settings_set(_, call):
     except Exception as e:  # noqa: BLE001  保存失败已回滚内存值
         LOGGER.error(f"【支付设置】保存 {field} 失败: {type(e).__name__}")
         return await _show_panel(call, "❌ 保存配置失败，请查看日志")
-    LOGGER.info(f"【支付设置】管理员 {call.from_user.id} 修改 {field}={value}")
+    LOGGER.info(f"【支付设置】owner {call.from_user.id} 修改 {field}={value}")
     await _show_panel(call, f"✅ {name}已设置为 {value}")
+
+
+# 必须注册在上面三个 owner 处理器之后；~owner_on_filter 保证与它们互斥
+@bot.on_callback_query(filters.regex(OWNER_ONLY_RE) & admins_on_filter & ~owner_on_filter)
+async def pay_settings_owner_only(_, call):
+    await callAnswer(call, OWNER_ONLY_TIP, True)
 
 
 async def _attention_text():
@@ -167,7 +179,7 @@ async def pay_gateway_query(_, call):
 async def pay_retry_fulfill(_, call):
     no = call.data[len(CB_RETRY_PREFIX):]
     await callAnswer(call, '⏳ 正在重试开通…')
-    LOGGER.info(f"【支付管理】管理员 {call.from_user.id} 点击重试开通")
+    LOGGER.info(f"【支付管理】管理员 {call.from_user.id} 点击重试开通 订单 {log_safe(no)}")
     _, text = await pay_admin.retry_fulfill(no)
     detail, buttons = await _order_reply(no)
     await editMessage(call, f"{text}\n\n{detail}", buttons=buttons or back_panel_ikb())

@@ -5,16 +5,10 @@ from bot import admins, owner, group, LOGGER
 from pyrogram.enums import ChatMemberStatus
 
 
-# async def owner_filter(client, update):
-#     """
-#     过滤 owner
-#     :param client:
-#     :param update:
-#     :return:
-#     """
-#     user = update.from_user or update.sender_chat
-#     uid = user.id
-#     return uid == owner
+# 只放行 owner（config.owner）；三个参数给 on 用
+async def owner_on_filter(filt, client, update) -> bool:
+    user = update.from_user or update.sender_chat
+    return bool(user is not None and user.id == owner)
 
 # 三个参数给on用
 async def admins_on_filter(filt, client, update) -> bool:
@@ -96,6 +90,7 @@ async def user_in_group_on_filter(filt, client, update):
 # 过滤 on_message or on_callback 的admin
 admins_on_filter = create(admins_on_filter)
 admins_filter = create(admins_filter)
+owner_on_filter = create(owner_on_filter)
 
 # 过滤 是否在群内
 user_in_group_f = create(user_in_group_filter)
