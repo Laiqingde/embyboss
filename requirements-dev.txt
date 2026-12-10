@@ -1,2 +1,6 @@
-# 开发 / 测试依赖（不进入运行时镜像）。安装：uv pip install -r requirements.txt -r requirements-dev.txt
+# 开发 / 测试依赖（不进入运行时镜像）。安装：uv pip install -r requirements-dev.txt
+# 先引入运行时依赖：requirements.txt 是 UTF-16 LE 带 BOM，pip 和 uv 都能经 -r 正确解析（已验证）。
+# Windows 上 requirements.txt 里的 uvloop 无法安装，需先用去掉 uvloop 的副本代替（见 CHANGELOG 2026-12-09 P2 验证）。
+-r requirements.txt
 pytest~=8.3
+aioresponses~=0.7.9

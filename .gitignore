@@ -15,3 +15,5 @@ log
 bot-env
 .venv/
 tmp/
+# 运行配置含支付密钥等明文，不入库（模板见 config_example.json）
+/config.json
