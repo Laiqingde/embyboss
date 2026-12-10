@@ -42,11 +42,11 @@ def go_callback(days: int, pay_type: str) -> str:
     return f"{CB_GO_PREFIX}{days}-{pay_type}"
 
 
-# 解析 payrenew_go-{days}-{pay_type}；格式不对返回 None（天数范围由 start_order 再校验）。
-def parse_go_callback(data: str) -> Optional[Tuple[int, str]]:
-    if not isinstance(data, str) or not data.startswith(CB_GO_PREFIX):
+# 解析 {prefix}{days}-{pay_type}（默认续期前缀，P6 购买注册传自己的前缀）；格式不对返回 None（天数范围由 start_order 再校验）。
+def parse_go_callback(data: str, prefix: str = CB_GO_PREFIX) -> Optional[Tuple[int, str]]:
+    if not isinstance(data, str) or not data.startswith(prefix):
         return None
-    parts = data[len(CB_GO_PREFIX):].split("-")
+    parts = data[len(prefix):].split("-")
     if len(parts) != 2 or not parts[0].isdigit() or parts[1] not in PAY_TYPES:
         return None
     return int(parts[0]), parts[1]
@@ -60,15 +60,16 @@ class PaymentMessage:
 
 
 # 根据 start_order 的结果组织给用户的支付消息。payurl 发链接按钮；qrcode、urlscheme 渲染二维码（urlscheme 同时附上原文，
-# 因为 Telegram 链接按钮只接受 http(s)/tg 链接）。
-def payment_message(started) -> PaymentMessage:
+# 因为 Telegram 链接按钮只接受 http(s)/tg 链接）。kind 为 register 时（P6）换成购买注册的文案。
+def payment_message(started, kind: str = "renew") -> PaymentMessage:
+    register = kind == "register"
     result = started.result
     pay_name = PAY_TYPE_NAMES.get(started.pay_type or "", started.pay_type or "—")
     lines = []
     if started.reused:
         lines.append("⚠️ 你已有一笔待支付的订单，请先完成这一笔（如需更改天数，请等它过期后重新下单）。\n")
     lines += [f"🧾 订单号：`{started.out_trade_no}`",
-              f"📅 续期天数：{started.days} 天",
+              f"📅 {'购买' if register else '续期'}天数：{started.days} 天",
               f"💰 应付金额：**{started.amount} 元**（{pay_name}）"]
     if started.expire_at is not None:
         lines.append(f"⏳ 请在 {started.expire_at.strftime('%Y-%m-%d %H:%M')} 前完成支付，逾期订单自动关闭")
@@ -82,5 +83,8 @@ def payment_message(started) -> PaymentMessage:
     else:
         qr = result.value
         lines.append(f"\n请用{pay_name}扫描二维码支付。")
-    lines.append("付款成功后会自动续期并私聊通知你，无需其他操作。")
+    if register:
+        lines.append("付款成功后我会私聊提示你发送「用户名 密码 安全码」完成开通。")
+    else:
+        lines.append("付款成功后会自动续期并私聊通知你，无需其他操作。")
     return PaymentMessage(text="\n".join(lines), url=url, qr_content=qr)

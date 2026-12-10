@@ -17,6 +17,14 @@
    保护，回调、对账、补偿重试并发或重复执行都只会加一次。
 4. 提交之后：若第 3 步发现用户在预读之后才刚到期（第 2 步没解封），补做一次解封，失败只记日志（与续期码一致）；
    然后私聊用户新的到期时间（只有真正把订单改为 fulfilled 的那次执行才发）。
+
+购买注册（P6，kind=register）：开通需要用户提供「用户名 密码 安全码」，不能自动建号，所以开通钩子 fulfill_register 只做
+「提示/提醒用户输入」并设置待输入状态，返回 service.FULFILL_AWAITING_INPUT；对账的补偿重试沿用同样的退避和次数上限，
+每次重试就是一次提醒，到上限后转人工。真正建号由注册队列（register_queue）在用户提交后完成：
+1. paid_register_precheck：不加锁预检订单（属于该用户、kind=register、仍是 paid）和用户（存在、还没有 Emby 账户）。
+2. Emby 建号（emby_create(password=用户自设)）。失败则订单保持 paid，用户可重新提交。
+3. complete_paid_register 一个事务里：锁订单 → 仍是 paid → 锁 emby 行 → 仍没有 embyid → 写 emby 行 → 订单 paid -> fulfilled → 提交。
+   锁顺序与续期一致（先订单后用户）。任何一步不满足就回滚，并由调用方删除第 2 步刚建的 Emby 账户，保证一个订单最多对应一个账户。
 """
 import asyncio
 from dataclasses import dataclass
@@ -29,7 +37,7 @@ from bot.payments.base import PaymentError, log_safe
 from bot.sql_helper import Session
 from bot.sql_helper import sql_order
 from bot.sql_helper.sql_emby import Emby
-from bot.sql_helper.sql_order import KIND_RENEW, STATUS_FULFILLED, STATUS_PAID, PayOrder
+from bot.sql_helper.sql_order import KIND_REGISTER, KIND_RENEW, STATUS_FULFILLED, STATUS_PAID, PayOrder
 
 # fulfill_renew 的返回值
 FULFILLED = "fulfilled"   # 本次完成续期并把订单改为 fulfilled
@@ -171,6 +179,113 @@ async def fulfill_renew(order: PayOrder) -> str:
     return FULFILLED
 
 
+# ---------- 购买注册（P6） ----------
+
+class AccountExists(FulfillError):
+    """该 tg 已有 Emby 账户，注册订单无法开通，需人工处理（改续期或退款）。"""
+
+
+# paid_register_precheck / complete_paid_register 的结果
+REG_OK = "ok"                    # 预检通过
+REG_DONE = "registered"          # 已写入 emby 表并把订单改为 fulfilled
+REG_ALREADY = "already"          # 订单已 fulfilled
+REG_ORDER_INVALID = "order_invalid"  # 订单不存在、不属于该用户、不是 register 或状态不是 paid/fulfilled
+REG_NO_USER = "no_user"          # emby 表没有该 tg（未 /start）
+REG_HAS_ACCOUNT = "has_account"  # 该 tg 已有 Emby 账户
+
+
+# 该用户最早付款、尚未开通的注册订单（面板「继续开通」用）；没有返回 None。
+def get_open_register_order(tg: int) -> Optional[PayOrder]:
+    orders = sql_order.get_paid_orders(tg, KIND_REGISTER)
+    return orders[0] if orders else None
+
+
+def _check_register(order: Optional[PayOrder], tg: int, user: Optional[Emby]) -> str:
+    if order is None or order.tg != tg or order.kind != KIND_REGISTER:
+        return REG_ORDER_INVALID
+    if order.status == STATUS_FULFILLED:
+        return REG_ALREADY
+    if order.status != STATUS_PAID:
+        return REG_ORDER_INVALID
+    if user is None:
+        return REG_NO_USER
+    if user.embyid:
+        return REG_HAS_ACCOUNT
+    return REG_OK
+
+
+# 建号前的不加锁预检。返回 (结果, 订单快照)；结果为 REG_OK 才继续建号。
+def paid_register_precheck(out_trade_no: str, tg: int) -> Tuple[str, Optional[PayOrder]]:
+    order, user = _preview(out_trade_no)
+    if order is not None and order.tg != tg:
+        user = None
+    return _check_register(order, tg, user), order
+
+
+# Emby 建号成功后在一个事务里落库并把订单改为 fulfilled。返回 REG_DONE 或拒绝原因（已回滚，调用方需删除刚建的 Emby 账户）。
+# 字段与现有注册一致：embyid/name/pwd/pwd2、lv='b'、cr=现在、ex=建号时算出的到期时间（现在 + 订单天数）；us 不动（付费注册不消耗资格）。
+def complete_paid_register(out_trade_no: str, tg: int, embyid: str, name: str, pwd: str, pwd2: str,
+                           ex: datetime, now: Optional[datetime] = None) -> str:
+    with Session() as session:
+        try:
+            order = sql_order.get_order_for_update(session, out_trade_no)
+            user = None
+            if order is not None and order.tg == tg:
+                user = session.query(Emby).filter(Emby.tg == tg).with_for_update().first()
+            result = _check_register(order, tg, user)
+            if result != REG_OK:
+                session.rollback()
+                return result
+            user.embyid = embyid
+            user.name = name
+            user.pwd = pwd
+            user.pwd2 = pwd2
+            user.lv = 'b'
+            user.cr = now or datetime.now()
+            user.ex = ex
+            if not sql_order.mark_order_fulfilled(out_trade_no, session=session):
+                raise FulfillError("订单状态迁移 paid -> fulfilled 失败")
+            session.commit()
+            return REG_DONE
+        except Exception:
+            session.rollback()
+            raise
+
+
+def _max_fulfill_attempts() -> int:
+    from bot.payments.reconcile import MAX_FULFILL_ATTEMPTS  # 延迟导入，避免循环依赖
+    return MAX_FULFILL_ATTEMPTS
+
+
+# kind=register 的开通钩子：不能自动建号，只私聊提示用户输入开通信息并设置待输入状态，返回 FULFILL_AWAITING_INPUT。
+# handle_paid 首次调用时发「付款成功，请设置账户」；补偿重试时发「提醒」；重试次数已到上限时不再提醒（对账会发转人工通知）。
+# 订单已 fulfilled 返回 ALREADY；不是 paid 返回 SKIPPED；用户已有 Emby 账户抛 AccountExists（只在第一次私聊说明）。
+async def fulfill_register(order: PayOrder) -> str:
+    from bot.payments import register_flow
+    no = order.out_trade_no
+    current, user = await asyncio.to_thread(_preview, no)
+    if current is None:
+        LOGGER.warning(f"注册开通：订单不存在 out_trade_no={log_safe(no)}")
+        return SKIPPED
+    if current.status == STATUS_FULFILLED:
+        return ALREADY
+    if current.status != STATUS_PAID:
+        LOGGER.warning(f"注册开通：订单状态为 {current.status}，跳过 out_trade_no={log_safe(no)}")
+        return SKIPPED
+    attempts = current.fulfill_attempts or 0
+    if user is not None and user.embyid:
+        if attempts == 0:
+            await service.send_user_message(current.tg, register_flow.has_account_text(current),
+                                            what=f"注册订单已有账户 {log_safe(no)}")
+        raise AccountExists(f"用户 {current.tg} 已有 Emby 账户，注册订单需人工处理")
+    register_flow.pending_inputs.set(current.tg, no)
+    if attempts < _max_fulfill_attempts():
+        await service.send_user_message(current.tg, register_flow.input_prompt_text(current, reminder=attempts > 0),
+                                        what=f"注册开通提示 {log_safe(no)}")
+    return service.FULFILL_AWAITING_INPUT
+
+
 # 把本模块的开通钩子注册到订单服务。由 bot/scheduler/pay_reconcile.py 在启动时调用；重复调用无副作用。
 def install_fulfillers() -> None:
     service.register_fulfiller(KIND_RENEW, fulfill_renew)
+    service.register_fulfiller(KIND_REGISTER, fulfill_register)

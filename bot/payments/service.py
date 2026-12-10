@@ -14,6 +14,9 @@
 支付链接/二维码，reused=True）；另限制频率：同一用户 ORDER_MIN_INTERVAL_SECONDS 秒内最多新建 1 单、每小时最多
 MAX_ORDERS_PER_HOUR 单。计数直接查 pay_order（按 tg 有索引），不用内存计数：重启不清零，也不需要额外的清理逻辑。
 同一用户并发下单（连点按钮）由进程内的按用户 asyncio 锁串行化，避免两次检查都看到「没有 pending」。
+
+trade_no 比对（P6 评审）：下单时已保存网关返回的 trade_no（set_order_payment）；到账时若回调/查单的 trade_no 与之不一致，
+只记 warning、不阻断到账（金额、pid、签名已校验），并以到账时的 trade_no 覆盖（与 P5 行为一致）。
 """
 import asyncio
 import json
@@ -45,6 +48,10 @@ RESULT_PID_MISMATCH = "pid_mismatch"
 RESULT_NOT_PAID = "not_paid"        # 查单显示未支付
 RESULT_ERROR = "error"              # 数据库等内部错误，可重试
 OK_RESULTS = (RESULT_PAID, RESULT_DUPLICATE)
+
+# 开通钩子的返回值（P6）：订单需要用户提供信息（购买注册要用户输入用户名/密码/安全码）才能开通，本次只发了提醒。
+# 对账的补偿重试据此把这次调用计为「提醒」而不是「开通成功」，到达次数上限时转人工。
+FULFILL_AWAITING_INPUT = "awaiting_input"
 
 # 原始回调/查单参数入库前去掉的字段（大小写不敏感）
 _RAW_EXCLUDED = ("sign", "sign_type", "key")
@@ -275,6 +282,17 @@ async def _create_and_submit(tg: int, kind: str, days: int, pay_type: str, clien
                         expire_at=order.created_at + timedelta(minutes=pay.order_expire_minutes))
 
 
+# P6 评审：到账时比对下单时保存的网关 trade_no。不一致只记 warning、不阻断到账——金额、pid、签名都已校验，
+# 订单号也匹配；trade_no 不一致更可能是网关重新建单/换通道，拒收会让已付款的用户开不了通。两边任一为空时不比对。
+def _check_trade_no(order: PayOrder, trade_no: Optional[str], source: str) -> bool:
+    saved = order.trade_no
+    if not saved or not trade_no or str(trade_no) == str(saved):
+        return True
+    LOGGER.warning(f"到账 trade_no 与下单时网关返回的不一致（不阻断到账）out_trade_no={log_safe(order.out_trade_no)} "
+                   f"source={source} saved={log_safe(saved)} got={log_safe(trade_no)}")
+    return False
+
+
 # 事务内：锁单 → 核对金额 → 迁移为 paid → 提交。返回 (结果, 提交后的订单快照)。
 def _mark_paid_tx(out_trade_no: str, trade_no: Optional[str], money: Decimal, pay_type: Optional[str],
                   notify_raw: Optional[str], source: str) -> Tuple[str, Optional[PayOrder]]:
@@ -289,6 +307,7 @@ def _mark_paid_tx(out_trade_no: str, trade_no: Optional[str], money: Decimal, pa
                 LOGGER.warning(f"到账金额不符 out_trade_no={log_safe(out_trade_no)} source={source} "
                                f"money={money} amount={order.amount}")
                 return RESULT_AMOUNT_MISMATCH, None
+            _check_trade_no(order, trade_no, source)
             status = order.status
             if status in (STATUS_PAID, STATUS_FULFILLED):
                 session.rollback()

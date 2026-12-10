@@ -9,6 +9,7 @@ from bot.func_helper.emby import emby
 from bot.func_helper.utils import members_info
 from bot.payments import service as pay_service
 from bot.payments.renew_flow import CB_START as PAY_RENEW_CB, pay_renew_visible
+from bot.payments.register_flow import CB_START as PAY_REGISTER_CB, pay_register_visible
 
 cache = Cache()
 
@@ -25,6 +26,9 @@ def judge_start_ikb(is_admin: bool, account: bool) -> InlineKeyboardMarkup:
         d.append(['👑 创建账户', 'create'])
         d.append(['⭕ 换绑TG', 'changetg'])
         d.append(['🔍 绑定TG', 'bindtg'])
+        # 付费注册按钮（P6）：只对还没有 Emby 账户的用户、且付费开关打开时显示
+        if pay_register_visible(pay_service.pay_config(), account):
+            d.append(['💳 购买注册', PAY_REGISTER_CB])
         # 如果邀请等级为d （未注册用户也能使用），则显示兑换商店
         if _open.invite_lv == 'd':
             d.append(['🏪 兑换商店', 'storeall'])

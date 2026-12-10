@@ -220,11 +220,13 @@ class Embyservice(metaclass=Singleton):
         
         return EmbyApiResult(False, error="达到最大重试次数")
 
-    async def emby_create(self, name: str, days: int) -> Union[Tuple[str, str, datetime], bool]:
+    async def emby_create(self, name: str, days: int,
+                          password: Optional[str] = None) -> Union[Tuple[str, str, datetime], bool]:
         """
         创建 Emby 账户
         :param name: 用户名
         :param days: 有效天数
+        :param password: 用户自设的密码（P6 付费注册）；不传时自动生成 8 位随机密码（原有行为）。不写日志。
         :return: (用户ID, 密码, 过期时间) 或 False
         """
         try:
@@ -243,7 +245,8 @@ class Embyservice(metaclass=Singleton):
                 return False
             
             # 2. 设置密码
-            password = await pwd_create(8)
+            if password is None:
+                password = await pwd_create(8)
             pwd_data = pwd_policy(user_id, new=password)
             result = await self._request('POST', f'/emby/Users/{user_id}/Password', json=pwd_data)
             if not result.success:

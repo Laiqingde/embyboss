@@ -1,5 +1,15 @@
+"""
+注册队列：开放注册、注册码注册和（P6）付费注册共用。
+
+付费注册任务（RegisterJob.order_no 非空）与原有任务的区别：
+- 入队和处理都跳过注册名额检查（名额已在付款前检查过；钱付了必须能开号），也不检查/扣除注册资格 us；
+- Emby 密码用用户自设的 job.password（不自动生成），密码不写日志、不回显；
+- 建号成功后由 entitlements.complete_paid_register 在订单行锁内写 emby 表并把订单 paid -> fulfilled；
+  落库被拒（订单已开通、该 tg 已有账户等）或异常时删除刚建的 Emby 账户，保证一个订单最多一个账户；
+- 建号失败时订单保持 paid，私聊失败原因，并重新设置待输入状态，用户可以直接重新提交。
+"""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
@@ -8,6 +18,7 @@ from bot.func_helper.concurrency import get_user_lock
 from bot.func_helper.emby import emby
 from bot.func_helper.fix_bottons import re_create_ikb
 from bot.func_helper.msg_utils import editMessage, sendMessage
+from pyromod.helpers import ikb
 from bot.func_helper.utils import tem_adduser
 from bot.sql_helper.sql_emby import sql_get_emby, sql_update_emby, Emby
 
@@ -19,6 +30,13 @@ class RegisterJob:
     stats: bool
     days: int
     status_message: object
+    # P6 付费注册：用户自设的 Emby 密码（不进 repr，避免日志/异常里泄露）和订单号；原有注册路径不传
+    password: Optional[str] = field(default=None, repr=False)
+    order_no: Optional[str] = None
+
+    @property
+    def paid(self) -> bool:
+        return bool(self.order_no)
 
 
 class RegisterQueueManager:
@@ -60,11 +78,16 @@ class RegisterQueueManager:
         async with self._lock:
             if job.user_id in self._busy_users:
                 return False, "duplicate", None
-            current_tem = int(_open.tem or 0)
-            if current_tem + self._reserved_slots >= _open.all_user:
-                return False, "slot_full", None
-            if self._queue.qsize() >= self._max_waiting_queue_size_locked():
-                return False, "queue_full", None
+            if job.paid:
+                # 付费订单不受名额限制（付款前已检查），只受队列长度上限约束
+                if self._queue.qsize() >= self._configured_queue_limit():
+                    return False, "queue_full", None
+            else:
+                current_tem = int(_open.tem or 0)
+                if current_tem + self._reserved_slots >= _open.all_user:
+                    return False, "slot_full", None
+                if self._queue.qsize() >= self._max_waiting_queue_size_locked():
+                    return False, "queue_full", None
 
             ahead = self._active_jobs + self._queue.qsize()
             self._busy_users.add(job.user_id)
@@ -92,6 +115,8 @@ class RegisterQueueManager:
 
     async def _process_job(self, job: RegisterJob):
         async with get_user_lock(job.user_id):
+            if job.paid:
+                return await self._process_paid_job(job)
             current = sql_get_emby(tg=job.user_id)
             if not current:
                 return await self._safe_edit(job.status_message, "⚠️ 数据库没有你，请重新 /start录入")
@@ -175,6 +200,84 @@ class RegisterQueueManager:
                 f'{emby_line}\n\n'
                 f'**·【服务器】 - 查看线路和密码**',
             )
+
+    async def _process_paid_job(self, job: RegisterJob):
+        # 延迟导入：payments 模块依赖较少，但保持本模块导入期不变
+        from bot.payments import entitlements as ent
+        from bot.payments import register_flow
+        from bot.payments.base import log_safe
+
+        no = job.order_no
+        retry_ikb = ikb([[('📝 继续开通', register_flow.CB_INPUT), ('💫 用户主页', 'members')]])
+        result, order = await asyncio.to_thread(ent.paid_register_precheck, no, job.user_id)
+        if result != ent.REG_OK:
+            return await self._paid_rejected(job, result, order)
+
+        await self._safe_edit(
+            job.status_message,
+            f'🆗 已进入处理\n\n订单号：`{no}`\n用户名：**{job.username}**  安全码：**{job.pwd2}** \n\n'
+            f'__正在为您初始化账户，更新用户策略__......',
+        )
+        data = await emby.emby_create(name=job.username, days=order.days, password=job.password)
+        if not data:
+            LOGGER.warning(f"【付费注册】建号失败，订单保持 paid tg={job.user_id} out_trade_no={log_safe(no)}")
+            register_flow.pending_inputs.set(job.user_id, no)
+            return await self._safe_edit(
+                job.status_message,
+                f'**❎ 开通失败，订单仍然有效（已付款，尚未开通）**\n\n'
+                f'- 可能已有此账户名，或含有特殊字符\n- 或 Emby 服务器连接不通\n\n'
+                f'请直接重新发送 `用户名 密码 安全码` 重新提交，或稍后点「📝 继续开通」。\n订单号：`{no}`',
+                retry_ikb,
+            )
+        eid, pwd, ex = data[0], data[1], data[2]
+        try:
+            done = await asyncio.to_thread(ent.complete_paid_register, no, job.user_id, eid, job.username, pwd,
+                                           job.pwd2, ex)
+        except Exception as e:
+            LOGGER.error(f"【付费注册】落库异常 tg={job.user_id} out_trade_no={log_safe(no)}: {type(e).__name__}")
+            done = None
+        if done != ent.REG_DONE:
+            await self._rollback_created_account(job.user_id, eid, f"付费注册落库未完成 result={done}")
+            if done is None:
+                register_flow.pending_inputs.set(job.user_id, no)
+                return await self._safe_edit(job.status_message,
+                                             f"❌ 账户初始化失败，订单仍有效，请稍后重新提交。\n订单号：`{no}`", retry_ikb)
+            return await self._paid_rejected(job, done, order)
+
+        tem_adduser()
+        register_flow.pending_inputs.pop(job.user_id)
+        LOGGER.info(f"【付费注册】tg={job.user_id} out_trade_no={log_safe(no)} name={log_safe(job.username)} "
+                    f"embyid={eid} days={order.days} ex={ex}")
+        await self._safe_edit(
+            job.status_message,
+            f'**▎创建用户成功🎉**\n\n'
+            f'· 订单号码 | `{no}`\n'
+            f'· 用户名称 | `{job.username}`\n'
+            f'· 用户密码 | 你刚才设置的密码（为安全不再显示）\n'
+            f'· 安全密码 | `{job.pwd2}`（仅发送一次）\n'
+            f'· 到期时间 | `{ex.strftime("%Y-%m-%d %H:%M:%S")}`\n'
+            f'· 当前线路：\n'
+            f'{emby_line}\n\n'
+            f'**·【服务器】 - 查看线路和密码**',
+        )
+
+    async def _paid_rejected(self, job: RegisterJob, result: str, order):
+        from bot.payments import entitlements as ent
+        from bot.payments.base import log_safe
+
+        no = job.order_no
+        if result == ent.REG_ALREADY:
+            text = f"✅ 该订单已开通过账户，无需重复提交。\n订单号：`{no}`"
+        elif result == ent.REG_HAS_ACCOUNT:
+            LOGGER.error(f"【付费注册】该 tg 已有 Emby 账户，注册订单需人工处理 tg={job.user_id} out_trade_no={log_safe(no)}")
+            text = (f"⚠️ 你已经有 Emby 账户，这笔注册订单无法再开通新账户。\n订单号：`{no}`\n"
+                    f"已转人工处理，请联系管理员并提供订单号（可改为续期或退款）。")
+        elif result == ent.REG_NO_USER:
+            text = "⚠️ 数据库没有你，请重新 /start录入后再点「📝 继续开通」。"
+        else:
+            LOGGER.warning(f"【付费注册】订单不可开通 result={result} tg={job.user_id} out_trade_no={log_safe(no)}")
+            text = f"⚠️ 没有找到可开通的已付款注册订单。\n订单号：`{no}`"
+        return await self._safe_edit(job.status_message, text)
 
     async def _safe_edit(self, message, text: str, buttons=None):
         result = await editMessage(message, text, buttons)
