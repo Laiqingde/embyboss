@@ -212,7 +212,7 @@ c.set_main_option('sqlalchemy.url', DATABASE_URL); command.downgrade(c, '2026120
 | 组件 | 实现 | 说明 |
 | --- | --- | --- |
 | 数据库 | `mysql:5.7` 容器，数据目录 tmpfs | 每次 `test` 前重建库，Bot 启动时自动迁移。 |
-| Emby | `emby/embyserver:latest` 一次性容器（实测 4.10.3.0），不挂媒体库 | `scripts/pay_e2e/emby_init.py` 调 Emby 启动向导 API（`/Startup/Configuration`、`/Startup/User`、`/Startup/Complete`）建管理员，登录后 `POST /Auth/Keys` 建 API key，全程无交互。 |
+| Emby | `emby/embyserver:4.10.3.0` 一次性容器（锁定为 2026-12-10 实测通过的版本，升级前先在模拟环境重跑），不挂媒体库 | `scripts/pay_e2e/emby_init.py` 调 Emby 启动向导 API（`/Startup/Configuration`、`/Startup/User`、`/Startup/Complete`）建管理员，登录后 `POST /Auth/Keys` 建 API key，全程无交互。 |
 | 易支付网关 | `scripts/mock_epay/app.py`（FastAPI） | 实现 `mapi.php` 下单（验签，返回 `payurl` / `qrcode` / `urlscheme`，可切换）、`api.php?act=order` 查单（可配置返回 / 不返回 / 返回错误的 `pid`），以及测试接口 `POST /_mock/pay`（标记已付并按协议回调，`notify` 可选 `normal`、`none` 回调丢失、`duplicate` 重复、`tamper_resign` 改金额并重签、`tamper_nosign` 改金额不重签、`badsign`、`wrong_pid`、`delay` 延迟）、`/_mock/renotify`、`/_mock/config`、`/_mock/orders/{订单号}`。签名独立实现，不 import 被测代码（`tests/test_mock_epay_sign.py` 和驱动的 S18 交叉验证）。 |
 | Bot | `python:3.10-slim` 容器装 `requirements.txt` | 跑 `scripts/pay_e2e.py`：按 `main.py` 的顺序导入全部模块，内置 FastAPI 真实监听 `0.0.0.0:8838`（只在专用网络内可达），对账用真实的 `reconcile_once` 和 APScheduler 里的 `pay_reconcile` 任务。 |
 | Telegram | 替身客户端 `scripts/pay_e2e/fake_telegram.py` | 替换 Pyrogram Client 实例上的发送/编辑/删除/应答/`ask` 方法并记录；面板处理器函数被直接调用，传入真实的 Pyrogram `CallbackQuery` / `Message` 对象。 |
@@ -235,15 +235,17 @@ tar --exclude=./.git --exclude=./log --exclude=./config.json -cf - . | ssh root@
 
 # 服务器：先复制一份 run.sh 到目录外（down 会删除 /root/pay-e2e）
 cp /root/pay-e2e/src/scripts/pay_e2e/run.sh /root/pay-e2e-run.sh
-bash /root/pay-e2e-run.sh baseline       # 记录基线到 /root/pay-e2e-baseline.txt（已存在则不覆盖）
+bash /root/pay-e2e-run.sh baseline       # 记录基线到 /root/pay-e2e-baseline.txt（已存在则不覆盖；/root/pay-e2e 本身不计入基线）
 bash /root/pay-e2e-run.sh up             # 起 MySQL、Emby、模拟网关、Bot 容器，装依赖，初始化 Emby（首次拉镜像约 3 分钟）
 bash /root/pay-e2e-run.sh test           # 跑全部场景；只跑部分：test S01,S04
 bash /root/pay-e2e-run.sh import-check   # 顺带跑启动导入检查（独立数据库）
 ```
 
-`test` 每个场景输出一行 `RESULT <编号> PASS|FAIL <名称> | <检查项>`，最后 `SUMMARY`，并扫描 Bot 的文件日志和进程输出里有没有商户 key（`KEY_SCAN`）。完整输出在 `/root/pay-e2e/out/run.log`，结果 JSON 在 `out/results.json`，Bot 文件日志在 `out/bot-file.log`。
+`test` 每个场景输出一行 `RESULT <编号> PASS|FAIL <名称> | <检查项>`，最后 `SUMMARY`，并扫描 Bot 的文件日志和进程输出里有没有商户 key（`KEY_SCAN`）。完整输出在 `/root/pay-e2e/out/run.log`，结果 JSON 在 `out/results.json`，Bot 文件日志在 `out/bot-file.log`。**退出码**：全部 PASS 且 `KEY_SCAN PASS` 时为 0；任一场景 FAIL、驱动异常（此时多输出一行 `DRIVER FAIL`）或 `KEY_SCAN FAIL` 时为 1，可直接用在 CI 或 `&&` 链里。`scripts/pay_e2e.py` 自身的退出码：全部 PASS 为 0，有 FAIL 为 1，驱动异常为 2。
 
-密钥（MySQL root 密码、模拟商户 pid/key、Emby 管理员密码和 API key）在 `up` 时随机生成到 `/root/pay-e2e/secrets.env`（权限 600），不进仓库，`down` 时随目录删除。所有容器都在专用网络 `pay-e2e-net` 里，**不映射任何端口到宿主机**；不 `docker build`，不留构建缓存。
+密钥（MySQL root 密码、模拟商户 pid/key、Emby 管理员密码和 API key）在 `up` 时随机生成到 `/root/pay-e2e/secrets.env`（权限 600），不进仓库，`down` 时随目录删除。密钥不出现在任何进程的命令行参数里（宿主机 `ps` 能看到所有容器内外进程的参数）：`docker run` / `docker exec` 用 `--env-file` 读 `/root/pay-e2e/*.env`（按用途拆分，权限 600），MySQL 客户端用容器内的 `MYSQL_PWD` 环境变量，`emby_init.py` 从环境变量 `EMBY_ADMIN_PASSWORD` 读密码，`KEY_SCAN` 用 `grep -f` 从管道读模式。
+
+`PAY_E2E_BASE` 可以覆盖工作目录，但因为 `down` 会递归删除它，只接受 `/root/` 下一级、名字以 `pay-e2e` 开头的目录（如 `/root/pay-e2e`、`/root/pay-e2e-2`），否则 `down` 报错退出、不删除任何东西。所有容器都在专用网络 `pay-e2e-net` 里，**不映射任何端口到宿主机**；不 `docker build`，不留构建缓存。
 
 场景清单（编号与输出一致）：S01–S03 购买续期（payurl / qrcode / urlscheme 各一次，含过期账户解封、管理员 `/pay_order`、「向网关查单」、`/pay_orders`）；S04 购买注册（名额检查、输入消息删除、只回显用户名、确认、真实建号并用自设密码登录、`emby.pwd` 为空）；S05 回调丢失由调度器对账补单；S06 重复回调（含并发回调 + 对账）；S07 金额被篡改；S08 签名错误；S09 pid 不符（回调与查单）；S10 查单不返回 pid；S11 过期后才付款（对账补单）；S12 回调延迟到过期之后；S13 用户取消订单（取消后仍付款）；S14 Emby 临时失败后补偿重试；S15–S17 开放注册、注册码、续期码回归；S18 签名交叉验证。
 
@@ -262,9 +264,9 @@ bash /root/pay-e2e-run.sh pay <订单号> [notify]  # 另开终端：让模拟�
 ### 9.4 清理
 
 ```bash
-bash /root/pay-e2e-run.sh down     # 删除 pay-e2e-* 容器（连同匿名卷）、pay-e2e-net 网络、/root/pay-e2e，以及基线里没有的 mysql:5.7、emby/embyserver:latest、python:3.10-slim 镜像
-bash /root/pay-e2e-run.sh verify   # 与基线对比镜像、容器、网络、卷、/root 目录，输出 VERIFY PASS / FAIL
+bash /root/pay-e2e-run.sh down     # 删除 pay-e2e-* 容器（连同匿名卷）、pay-e2e-net 网络、/root/pay-e2e，以及基线里没有的 mysql:5.7、emby/embyserver:4.10.3.0、python:3.10-slim 镜像
+bash /root/pay-e2e-run.sh verify   # 与基线对比镜像、容器、网络、卷、/root 目录，并确认 /root/pay-e2e 已不存在；输出 VERIFY PASS（退出码 0）/ FAIL（退出码 1）
 rm -f /root/pay-e2e-run.sh /root/pay-e2e-baseline.txt
 ```
 
-`verify` 不比较 `/root/.orca*`（其他会话的工作目录，会自己变化）和 `/root/pay-e2e-run.sh`、基线文件本身。服务器上其他项目的容器、网络、卷不在本流程任何命令的操作范围内（所有命令只按 `pay-e2e-*` 名称和本次新拉的镜像操作）。
+`verify` 不比较 `/root/.orca*`（其他会话的工作目录，会自己变化）和 `/root/pay-e2e-run.sh`、基线文件本身。`/root/pay-e2e` 也不进 `/root` 目录对比：按 9.2 的顺序先上传源码再 `baseline`，基线时它已存在，若参与对比则 `down` 之后必然报差异；改为由 `verify` 单独检查它已被删除。服务器上其他项目的容器、网络、卷不在本流程任何命令的操作范围内（所有命令只按 `pay-e2e-*` 名称和本次新拉的镜像操作）。

@@ -2,9 +2,11 @@
 用 Emby 自带的启动向导 API 无交互初始化一次性测试 Emby：设置管理员 → 完成向导 → 管理员登录 → 创建 API key。
 只用标准库，在测试网络内的任意 python 容器里运行。成功时在 stdout 最后一行输出 EMBY_API_KEY=<key>（由运行脚本读取，不写进仓库）。
 
-用法：python emby_init.py http://pay-e2e-emby:8096 <管理员用户名> <管理员密码>
+用法：EMBY_ADMIN_PASSWORD=<管理员密码> python emby_init.py http://pay-e2e-emby:8096 <管理员用户名>
+（密码走环境变量而不是命令行参数：命令行参数在宿主机进程列表里可见）
 """
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -48,7 +50,7 @@ def wait_ready(base: str, seconds: int = 180) -> dict:
 
 
 def main():
-    base, admin, password = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
+    base, admin, password = sys.argv[1].rstrip("/"), sys.argv[2], os.environ["EMBY_ADMIN_PASSWORD"]
     info = wait_ready(base)
     print(f"Emby 版本 {info.get('Version')}")
     steps = [
