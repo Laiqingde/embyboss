@@ -2,6 +2,33 @@
 
 本文件记录 Laiqingde/embyboss（Sakura_embyboss 的 fork）的变更与结论，最新条目在最上方。
 
+## 2026-12-10（支付设置只允许 owner 操作）
+
+> 老板决定：改单价和开关付费只限 owner。状态：已提交至分支 `feat/pay-owner-only-settings`，等待 PR 合并，尚未部署。无数据库迁移、无配置项变化。
+
+### 修改
+
+- **涉及文件**：`bot/func_helper/filters.py`、`bot/modules/panel/pay_admin_panel.py`
+- 新增 `owner_on_filter`（`from_user`/`sender_chat` 的 id 等于 `config.owner`；原文件里只有一段注释掉的 `owner_filter`，项目其他 owner 判断都是处理器内手写 `!= owner`，没有可复用的过滤器）。
+- 「💳 支付设置」面板入口、付费总开关、单价 / 最少天数 / 最多天数 / 订单有效分钟这三个处理器从 `admins_on_filter` 改为 `owner_on_filter`。为什么：这些操作直接改收费，P7 里所有 admins 都能改，老板要求收紧到 owner。
+- 新增 `pay_settings_owner_only`：同一组回调 + `admins_on_filter & ~owner_on_filter`，非 owner 管理员点击时弹出「⛔ 仅 owner 可修改支付设置」。为什么不直接让过滤器挡掉：挡掉后按钮没有任何回应（Telegram 客户端一直转圈），管理员不知道是权限问题。陌生人仍然不命中任何处理器。
+- 查单（`/pay_order`、`/pay_orders`、面板「需人工处理订单」「按订单号查询」）、「向网关查单」「重试开通」保持 `admins_on_filter`：它们不改价格和开关，属于运维操作。「重试开通」是否也应限 owner 留给老板决定（见 PR 已知限制）。
+- 限制（推断，未在真实 Telegram 上点过）：非 owner 管理员进不了支付设置面板，因此面板里的「需人工处理订单」「按订单号查询」按钮对他们不可达，改用 `/pay_orders`、`/pay_order 订单号`；查单结果上的「返回支付设置」对他们只弹提示。
+
+### 修复
+
+- **涉及文件**：`bot/modules/panel/pay_admin_panel.py`
+- 「重试开通」的日志加上订单号（经 `log_safe` 转义），原来只记管理员 id，事后无法对应是哪一笔订单（评审小问题）。
+- **涉及文件**：`bot/modules/panel/member_panel.py`
+- 付费注册待输入处理器 `pay_register_input`：原来 `handle_register_input` 之后才 `msg.stop_propagation()`，处理中途抛异常时含密码的消息会继续传给后面 group 的处理器（评审追加）。改为 try/except/finally：无论是否出错都停止传播；出错只记异常类型名（异常信息可能带用户输入）。
+
+### 验证
+
+- **涉及文件**：`tests/test_pay_admin.py`、`tests/test_pay_p7_register.py`
+- 用真实 `filters.py` 和真实 `pay_admin_panel.py` 注册出的过滤器树：6 种设置回调 owner 恰好命中设置处理器、普通 admin 只命中提示处理器、陌生人不命中；查单类 4 种回调和 `/pay_order`、`/pay_orders` 两个命令 owner 和 admin 都命中、陌生人不命中；`owner_on_filter` 不放行 admin、陌生人和以授权群身份发言；提示处理器只调用一次 `callAnswer(…, True)`；重试开通日志含订单号。
+- `pay_register_input`：用 ast 取出 member_panel.py 里的真实函数体（整模块导入需要真实 Client 和数据库），处理出错时仍调用 `stop_propagation`，日志只有异常类型名、不含密码。
+- 反向验证：把 `member_panel.py`、`pay_admin_panel.py` 换回 master 版本，上述新测试 10 个失败；恢复后 `pytest` 全部 411 个通过（Windows，uv .venv，Python 3.10，依赖去掉 uvloop）。`scripts/startup_import_check.py` 需要可连的 MySQL，本次未运行。
+
 ## 2026-12-10（P7：管理、收尾修复和上线文档）
 
 > 「付费购买注册和续期」8 阶段计划的最后一阶段：`/config` 里的「💳 支付设置」、管理员查单与「需人工处理订单」「重试开通」；P6 评审遗留（`emby_create` 中途失败清理、付费注册开通信息确认、落库结果不明时不误删账户）；评审小问题（用户取消待支付订单、删除多余的 `asyncio` 依赖）；`/update_bot` 修复；付费注册不再保存 Emby 密码（老板决定）；上线文档 `docs/payment.md`。状态：已提交至分支 `feat/pay-p7-admin-docs`，等待 PR 合并，尚未部署；`pay.status` 默认关闭。无数据库迁移、无新增配置项。
